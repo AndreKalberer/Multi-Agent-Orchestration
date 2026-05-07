@@ -1,12 +1,14 @@
 # Instructions for Claude Code working in this repo
 
-## Read CONTEXT.md first
+## Read CONTEXT.md and DECISIONS.md first
 
 Always read `CONTEXT.md` before making any changes. It captures the
 design history, what's actually built versus claimed, and the open
-issue list. Do not propose changes that contradict the
-"non-negotiable design decisions" section without flagging it
-explicitly.
+issue list.
+
+Then read `DECISIONS.md`. It captures the *why* behind each
+non-negotiable design decision. Do not propose changes that contradict
+those decisions without engaging with the reasoning recorded there.
 
 ## How the user wants to work
 
