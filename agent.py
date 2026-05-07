@@ -17,7 +17,10 @@ Reference: claude code CLI flags
   --print / -p           non-interactive mode
   --output-format        text | json | stream-json
   --append-system-prompt append to the system prompt
-  --allowedTools         restrict which tools the agent can use
+  --tools                restrict which built-in tools the agent can see
+                         (use "" to disable all). NOTE: not --allowedTools;
+                         that flag controls permission auto-approval, not
+                         tool visibility.
   --model                sonnet | opus | haiku
 """
 import asyncio
@@ -87,11 +90,11 @@ class Agent:
         ]
         tools = cfg.get("allowed_tools", [])
         if tools:
-            cmd += ["--allowedTools", ",".join(tools)]
+            cmd += ["--tools", ",".join(tools)]
         else:
-            # No tools — pure reasoning agent. Pass empty list explicitly so
-            # claude code doesn't fall back to defaults.
-            cmd += ["--allowedTools", ""]
+            # No tools — pure reasoning agent. --tools "" is the documented
+            # mechanism to disable all built-in tools.
+            cmd += ["--tools", ""]
         return cmd
 
     async def start(self) -> None:

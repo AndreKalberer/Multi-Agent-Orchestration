@@ -3,7 +3,9 @@ Role registry. Each role is a config dict.
 
 Key fields:
 - system_prompt: the persona/instructions injected into Claude Code
-- allowed_tools: passed to claude code's --allowedTools flag
+- allowed_tools: list of built-in tool names this agent may use; passed
+                 to claude code via --tools (NOT --allowedTools, which
+                 controls permission auto-approval, not visibility)
 - can_request_agents: which roles this agent may spawn (empty = leaf)
 - model: sonnet | haiku | opus
 - default_token_budget: token allocation when this role runs

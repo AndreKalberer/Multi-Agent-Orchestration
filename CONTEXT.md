@@ -108,16 +108,81 @@ These are open. See "The 12-item issue list" below for the full picture.
 
 ### Blockers — system probably won't run until resolved
 
-1. **Claude Code CLI flags unverified.** `-p`, `--output-format stream-json`,
-   `--verbose`, `--append-system-prompt`, `--allowedTools`, `--model` —
-   all written from memory, none checked against current docs.
-2. **`--allowedTools ""`** empty-string trick to mean "no tools" —
-   unverified. May fail silently or default to all tools.
-3. **Stream-json event format assumed.** Code expects
-   `{"type": "assistant", "message": {"content": [{"type": "text", ...}]}}`.
-   Real format may differ.
-4. **Nothing has been run end-to-end.** All "smoke tests passed" claims
-   in the chat verified only that Python parses, not that anything works.
+1. ~~**Claude Code CLI flags unverified.**~~ **VERIFIED 2026-05-07** via
+   `claude --help`. All flags the code uses exist on the current CLI:
+   `-p` / `--print`, `--output-format` (with `stream-json` choice),
+   `--verbose`, `--append-system-prompt`, `--allowedTools` (also
+   aliased as `--allowed-tools`), `--model`. No flag changes required
+   for the names the code already uses.
+2. ~~**`--allowedTools ""`** empty-string trick~~ **VERIFIED BROKEN
+   2026-05-07** by direct test. Result of three variants on
+   `claude -p ... --output-format stream-json --verbose`:
+   - `--allowedTools ""` → ignored, all ~30 built-in tools still
+     visible in the `system.init.tools` array.
+   - `--allowedTools "Read,Grep"` → also ignored for visibility;
+     all ~30 tools still listed.
+   - `--tools ""` → correctly empties the tools array.
+
+   Root cause: the code treated `--allowedTools` as a tool-visibility
+   restrictor. It is not — `--allowedTools` controls *which tool
+   invocations skip the permission prompt*. The flag that controls
+   tool *visibility* is `--tools <tools...>`. **FIXED 2026-05-07** in
+   `agent.py._build_command`: replaced both branches with `--tools`.
+   The `allowed_tools` field name in `roles.py` is kept (it still
+   describes the intent — which tools the agent is allowed to use).
+   The roles.py docstring was updated to reflect that the field is
+   plumbed to `--tools`, not `--allowedTools`. End-to-end
+   verification deferred to item 4.
+3. ~~**Stream-json event format assumed.**~~ **VERIFIED 2026-05-07**
+   by capturing real stream-json output from `claude -p ... --verbose`.
+   The structure `agent.py._handle_event` parses is correct:
+   - `evt.type == "assistant"` → `evt.message.content[]` → blocks with
+     `type == "text"` and `text` field. ✓
+   - Token usage at `evt.message.usage` (input_tokens + output_tokens). ✓
+   - Final `result` event with `subtype: "success"`. ✓
+   - `system.init` event at start (currently ignored — fine).
+
+   Additional observations the code doesn't currently know about,
+   harmless but worth noting:
+   - Content blocks of `type: "thinking"` appear when extended
+     thinking is on. Code only matches `"text"`, so thinking blocks
+     fall through silently — correct behavior (don't parse internal
+     CoT as protocol).
+   - `rate_limit_event` and other unknown top-level types fall through
+     `_handle_event` with no branch — silently ignored. Fine.
+   - `system.init.tools` is the easiest way to verify whether a tool
+     restriction actually worked (use this in any future end-to-end test).
+4. ~~**Nothing has been run end-to-end.**~~ **VERIFIED 2026-05-07** —
+   `python run.py "what is 2+2"` ran cleanly on Windows. Dispatcher
+   spawned, decided FAST_PATH, returned "4", task marked done in 10
+   tokens. Event log written; SQLite queryable as documented in the
+   README. The golden path works.
+
+   Sharp edges surfaced during the run (NOT blockers — golden path
+   is fine — but worth fixing before declaring the project robust):
+
+   a. `run.py` defaults `WORKSPACE_ROOT` to `/tmp/orchestrator-workspaces`,
+      a Linux path. On Windows this path is `C:\tmp\...` which may not
+      exist. Workaround used: `WORKSPACE_ROOT=$TEMP/orchestrator-workspaces`.
+      Fix: use `tempfile.gettempdir()` for the default.
+
+   b. `run.py`'s box-drawing print characters (┌─, │, └─) fail under
+      Windows' default cp1252 console with UnicodeEncodeError. Workaround
+      used: `PYTHONUTF8=1`. Fix: either `sys.stdout.reconfigure(
+      encoding="utf-8")` at the top of `run.py` or replace with ASCII
+      box characters.
+
+   c. Windows ProactorEventLoop emits ResourceWarning ("I/O operation
+      on closed pipe") at process shutdown — subprocess transports
+      aren't explicitly closed. Cosmetic only, no functional impact.
+      Fix: explicitly close stdout/stderr transports in `Agent.kill()`
+      or use `_proc.communicate()` style cleanup.
+
+   d. Only the FAST_PATH branch was exercised. SOLO and TEAM paths
+      (where the `--tools` fix from item 2 actually matters) remain
+      unverified. Suggested next run: a slightly bigger task that the
+      dispatcher will route SOLO, like "summarize what this repo does
+      in two sentences."
 
 ### Reliability — will work intermittently, needs hardening
 
