@@ -362,6 +362,12 @@ class Coordinator:
         agent = self._active_agents[agent_id]
         final = ""
         spawn_results: list[tuple[str, str]] = []
+        # Safety net: kill agents that loop on tools without progressing.
+        # A normal SOLO task uses 5-30 tool calls. A loop uses 50+ all on
+        # the same Read. This cap is generous for real work but stops
+        # runaway loops we observed (agent re-reading after every edit).
+        tool_call_count = 0
+        TOOL_CALL_HARD_CAP = 60
 
         async for msg in agent.stream():
             if self._hard_stop_reason:
@@ -457,6 +463,19 @@ class Coordinator:
                 log_event("tool_use", task_id=self._task_id, agent_id=agent_id,
                           payload={"name": msg.data.get("name"),
                                    "input": msg.data.get("input", {})})
+                tool_call_count += 1
+                if tool_call_count > TOOL_CALL_HARD_CAP:
+                    log_event("agent_killed_runaway", task_id=self._task_id,
+                              agent_id=agent_id,
+                              payload={"reason": f"exceeded {TOOL_CALL_HARD_CAP} tool calls without TASK_COMPLETE",
+                                       "tool_call_count": tool_call_count})
+                    await agent.kill()
+                    if not final:
+                        final = (f"[killed: agent exceeded {TOOL_CALL_HARD_CAP} "
+                                 f"tool calls without finishing — likely stuck "
+                                 f"in a loop. Partial output:\n\n"
+                                 f"{agent.full_output[-1500:]}]")
+                    break
 
             elif msg.kind == "error":
                 log_event("error", task_id=self._task_id, agent_id=agent_id,

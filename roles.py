@@ -369,13 +369,19 @@ _SOLO_PROTOCOL_BLOCK = """\
 You are the only agent on this task. Do the work end-to-end.
 
 EFFICIENCY GUIDANCE (every redundant tool call is wasted tokens):
-- Read each file at most ONCE unless it's been edited since.
-- Prefer Edit over Write for modifying existing files — Write rewrites
+- Read each target file ONCE before editing. Do NOT re-read it after
+  Edit/Write succeeds. The Edit tool's success response is sufficient
+  proof; trust your edits. Looping read-edit-read-edit is the most
+  common failure mode — don't do it.
+- Prefer Edit over Write for modifying existing files. Write rewrites
   the whole file; Edit changes only what needs to change.
-- After Edit/Write, run a quick verification (grep for the change you
-  made, or run the relevant test) and move on. Don't re-read the whole
-  file to "double-check".
 - For small changes you don't need a plan; just do it.
+- After your edits return success, emit TASK_COMPLETE immediately.
+  Verify only via test runs or git diff if the user asked for them —
+  not by re-reading the file you just wrote.
+- Hard ceiling: if you've made more than ~10 tool calls and still
+  haven't emitted TASK_COMPLETE, you're stuck. Wrap up with whatever
+  you have and emit TASK_COMPLETE explaining the partial state.
 
 When done:
   TASK_COMPLETE: <final answer or summary of what you did>
