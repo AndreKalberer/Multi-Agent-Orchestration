@@ -1,0 +1,1118 @@
+"""
+Dashboard: a tiny stdlib-only HTTP viewer for the orchestrator's event log,
+with a task launcher form at the top of the sidebar.
+
+Run:
+    py dashboard.py            # serves on http://localhost:8765/
+    py dashboard.py --port 9000
+
+The dashboard polls SQLite (logs/orchestrator.db) and renders the live
+state of running and past tasks. New tasks can be submitted from the UI
+(POST /api/run) — the server spawns run.py as a detached subprocess; the
+new task appears in the polling cycle once it writes its first row.
+
+Design notes:
+- No external dependencies; only stdlib.
+- /api/run spawns run.py in a separate process and returns immediately.
+  The subprocess inherits the dashboard's env, so PYTHONUTF8 /
+  WORKSPACE_ROOT / TOKEN_BUDGET / AGENT_SLOTS / MAX_DEPTH set when
+  starting dashboard.py also apply to launched runs.
+- The HTML page polls /api/tasks and /api/task/<id>/events?since=<ts>
+  every ~1.5s. Events are appended to the on-screen log; agents and task
+  header are re-rendered each tick. Cheap because SQLite supports
+  concurrent readers (WAL mode is on, set by store.py).
+"""
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+
+DB_PATH = Path(__file__).parent / "logs" / "orchestrator.db"
+
+
+def _query(sql: str, params: tuple = ()) -> list[dict]:
+    if not DB_PATH.exists():
+        return []
+    c = sqlite3.connect(DB_PATH, timeout=5.0)
+    c.row_factory = sqlite3.Row
+    try:
+        rows = c.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        c.close()
+
+
+def list_tasks() -> list[dict]:
+    return _query(
+        """SELECT id, description, status, dispatch_decision, tokens_used,
+                  token_budget, agent_slots_used, agent_slot_budget,
+                  created_at, updated_at, result
+           FROM tasks ORDER BY created_at DESC LIMIT 200"""
+    )
+
+
+def get_task_summary(task_id: str) -> dict:
+    tasks = _query("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not tasks:
+        return {}
+    task = tasks[0]
+    agents = _query(
+        "SELECT * FROM agents WHERE task_id = ? ORDER BY created_at",
+        (task_id,),
+    )
+    task["agents"] = agents
+    # Pull project_dir out of the task_started event so the UI can show it
+    started = _query(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'task_started' "
+        "ORDER BY ts ASC LIMIT 1",
+        (task_id,),
+    )
+    if started:
+        try:
+            payload = json.loads(started[0]["payload"] or "{}")
+            task["project_dir"] = payload.get("project_dir")
+        except json.JSONDecodeError:
+            task["project_dir"] = None
+    return task
+
+
+def get_events(task_id: str, since: float = 0.0, limit: int = 500) -> list[dict]:
+    return _query(
+        """SELECT id, ts, agent_id, kind, payload FROM events
+           WHERE task_id = ? AND ts > ?
+           ORDER BY ts ASC, id ASC LIMIT ?""",
+        (task_id, since, limit),
+    )
+
+
+def _git_safety_check(pd: Path) -> dict:
+    """Return {'safe': bool, 'kind': 'clean'|'dirty'|'not_git', 'detail': str}.
+    Blocks launches against a dirty git working tree by default — agents
+    have full write access and could overwrite uncommitted work."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(pd), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {"safe": True, "kind": "no_git",
+                "detail": "git not available — proceeding without check"}
+    if out.returncode != 0:
+        return {"safe": True, "kind": "not_git",
+                "detail": "directory is not a git repo — agents will write directly"}
+    changes = (out.stdout or "").strip()
+    if not changes:
+        return {"safe": True, "kind": "clean", "detail": "git working tree clean"}
+    n_lines = len(changes.splitlines())
+    return {"safe": False, "kind": "dirty",
+            "detail": f"{n_lines} file(s) with uncommitted changes — "
+                      "commit/stash first, or override"}
+
+
+def launch_run(description: str, project_dir: str = "",
+               force: bool = False) -> dict:
+    """Spawn run.py as a detached subprocess. Returns immediately.
+    The new task appears in /api/tasks once run.py writes its first row.
+    If project_dir is given, it's passed as PROJECT_DIR env var so agents
+    work in that real directory instead of an isolated sandbox."""
+    repo_dir = Path(__file__).parent
+    run_py = repo_dir / "run.py"
+    if not run_py.exists():
+        return {"ok": False, "error": f"run.py not found at {run_py}"}
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    safety = None
+    if project_dir:
+        pd = Path(project_dir).expanduser().resolve()
+        if not pd.is_dir():
+            return {"ok": False, "error": f"project_dir does not exist: {pd}"}
+        safety = _git_safety_check(pd)
+        if not safety["safe"] and not force:
+            return {"ok": False, "error": safety["detail"],
+                    "kind": safety["kind"], "blocking": True}
+        env["PROJECT_DIR"] = str(pd)
+    else:
+        env.pop("PROJECT_DIR", None)  # don't leak from server's own env
+
+    popen_kwargs = dict(
+        cwd=repo_dir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+    )
+    # Run silently in its own process group so it survives Ctrl+C in the
+    # dashboard. CREATE_NO_WINDOW keeps Windows from popping a console.
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP
+            | subprocess.CREATE_NO_WINDOW
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(
+        [sys.executable, str(run_py), description], **popen_kwargs
+    )
+    out = {"ok": True, "pid": proc.pid}
+    if safety:
+        out["safety"] = safety
+    return out
+
+
+# ============================================================================
+# HTML — embedded so this is one self-contained file
+# ============================================================================
+
+INDEX_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>orchestrator — viewer</title>
+<style>
+  :root {
+    --bg: #0e1014;
+    --bg-2: #14171c;
+    --bg-3: #1a1e25;
+    --bg-hi: #21262e;
+    --fg: #e6e8eb;
+    --fg-mid: #a8adb6;
+    --fg-dim: #6c7280;
+    --accent: #7ab7ff;       /* primary cool blue — calmer than green */
+    --accent-soft: #7ab7ff33;
+    --ok: #6dd58c;
+    --warn: #f0c674;
+    --err: #f08a8a;
+    --bord: #232831;
+    --bord-soft: #1c2028;
+    --radius: 6px;
+    --ui-font: -apple-system, "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--fg);
+    font: 13px/1.5 var(--ui-font);
+    height: 100%;
+    -webkit-font-smoothing: antialiased;
+  }
+  body { display: flex; flex-direction: column; height: 100vh; }
+
+  /* scrollbars */
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--bord); border-radius: 6px; border: 2px solid var(--bg-2); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--bord-soft); }
+
+  /* top bar */
+  header {
+    padding: 0 18px; height: 44px; border-bottom: 1px solid var(--bord);
+    display: flex; gap: 14px; align-items: center; background: var(--bg-2);
+    flex-shrink: 0;
+  }
+  header .brand {
+    font-size: 13px; font-weight: 600; letter-spacing: .02em;
+    color: var(--fg);
+  }
+  header .brand .dot {
+    display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent); margin-right: 8px; vertical-align: middle;
+  }
+  header .conn {
+    margin-left: auto; font-size: 12px; color: var(--fg-dim);
+    display: flex; align-items: center; gap: 6px;
+  }
+  header .conn::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent);
+  }
+  header .conn.stale::before {
+    background: var(--err);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--err) 25%, transparent);
+  }
+
+  .layout { display: flex; flex: 1; min-height: 0; }
+
+  /* sidebar */
+  aside {
+    width: 320px; border-right: 1px solid var(--bord);
+    background: var(--bg-2);
+    flex-shrink: 0;
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .launcher {
+    padding: 14px 14px 12px; border-bottom: 1px solid var(--bord);
+    flex-shrink: 0;
+  }
+  .launcher .label {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--fg-dim); margin-bottom: 6px;
+  }
+  .launcher textarea {
+    width: 100%;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--bord); border-radius: var(--radius);
+    padding: 8px 10px; font: 13px/1.5 var(--ui-font);
+    resize: vertical; min-height: 64px; max-height: 200px;
+    transition: border-color .15s;
+  }
+  .launcher textarea:focus { outline: none; border-color: var(--accent); }
+  .launcher .row {
+    display: flex; gap: 10px; align-items: center; margin-top: 8px;
+  }
+  .launcher .pdir {
+    margin-top: 8px;
+    display: flex; gap: 6px; align-items: center;
+  }
+  .launcher .pdir input {
+    flex: 1; min-width: 0;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--bord); border-radius: var(--radius);
+    padding: 5px 8px; font: 12px var(--mono);
+    transition: border-color .15s;
+  }
+  .launcher .pdir input:focus { outline: none; border-color: var(--accent); }
+  .launcher .pdir input::placeholder { color: var(--fg-dim); }
+  .launcher .pdir .link {
+    font-size: 11px; color: var(--accent); cursor: pointer;
+    background: none; border: none; padding: 0;
+    text-decoration: underline; text-underline-offset: 2px;
+  }
+  .launcher .pdir .link:hover { filter: brightness(1.15); }
+  .launcher .warn {
+    font-size: 11px; color: var(--warn); margin-top: 6px;
+    display: none;
+  }
+  .launcher .warn.show { display: block; }
+  .launcher button {
+    background: var(--accent); color: var(--bg);
+    border: none; padding: 6px 16px; border-radius: var(--radius);
+    font: 13px/1 var(--ui-font); font-weight: 600;
+    cursor: pointer; transition: filter .15s, transform .05s;
+  }
+  .launcher button:hover { filter: brightness(1.08); }
+  .launcher button:active { transform: translateY(1px); }
+  .launcher button:disabled { opacity: .4; cursor: not-allowed; }
+  .launcher .hint { color: var(--fg-dim); font-size: 11px; }
+  .launcher .status { color: var(--fg-dim); font-size: 11px; margin-left: auto; }
+  .launcher .status.ok { color: var(--ok); }
+  .launcher .status.err { color: var(--err); }
+
+  .task-list-header {
+    padding: 12px 14px 6px;
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--fg-dim);
+  }
+  .task-list-scroll { overflow-y: auto; flex: 1; padding-bottom: 12px; }
+  .task {
+    margin: 0 8px 4px; padding: 9px 10px;
+    border-radius: var(--radius); cursor: pointer;
+    border: 1px solid transparent;
+    transition: background .12s, border-color .12s;
+  }
+  .task:hover { background: var(--bg-3); }
+  .task.active {
+    background: var(--bg-3); border-color: var(--accent-soft);
+  }
+  .task .desc {
+    color: var(--fg); font-size: 13px;
+    overflow: hidden; text-overflow: ellipsis; display: -webkit-box;
+    -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    margin-bottom: 6px;
+  }
+  .task .meta {
+    font-size: 11px; color: var(--fg-dim);
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+
+  /* badges */
+  .badge {
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+    background: var(--bg-hi); color: var(--fg-mid);
+    display: inline-flex; align-items: center; gap: 5px;
+    line-height: 1.4; white-space: nowrap;
+  }
+  .badge::before {
+    content: ""; width: 5px; height: 5px; border-radius: 50%;
+    background: currentColor; opacity: .9;
+  }
+  .badge.done { color: var(--ok); }
+  .badge.running, .badge.dispatching, .badge.spawning { color: var(--warn); }
+  .badge.failed, .badge.killed { color: var(--err); }
+  .badge.fast_path, .badge.solo, .badge.team { color: var(--accent); }
+  .badge.plain { color: var(--fg-dim); }
+  .badge.plain::before { display: none; }
+
+  /* main */
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .empty {
+    flex: 1; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; color: var(--fg-dim); gap: 8px; padding: 32px;
+    text-align: center;
+  }
+  .empty .big { font-size: 15px; color: var(--fg-mid); }
+  .empty .small { font-size: 12px; }
+
+  .task-header {
+    padding: 18px 22px 14px; border-bottom: 1px solid var(--bord);
+    background: var(--bg-2);
+  }
+  .task-header .desc {
+    color: var(--fg); font-size: 14px; line-height: 1.5;
+    margin-bottom: 12px; white-space: pre-wrap;
+  }
+  .task-header .meta {
+    color: var(--fg-mid); font-size: 12px;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .stat {
+    display: inline-flex; gap: 6px; align-items: baseline;
+    padding: 2px 10px; border-radius: 999px;
+    background: var(--bg-3); color: var(--fg-mid);
+  }
+  .stat .num { color: var(--fg); font-variant-numeric: tabular-nums; }
+  .stat .lbl { font-size: 11px; color: var(--fg-dim); }
+
+  .panes { flex: 1; display: flex; min-height: 0; }
+  .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .pane.agents { width: 320px; border-right: 1px solid var(--bord); flex-shrink: 0; background: var(--bg-2); }
+  .pane.events { flex: 1; }
+  .pane-head {
+    display: flex; align-items: center; gap: 12px;
+    padding: 11px 18px; border-bottom: 1px solid var(--bord); flex-shrink: 0;
+  }
+  .pane-head h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--fg-dim); margin: 0; font-weight: 600;
+  }
+  .pane-head .count { font-size: 11px; color: var(--fg-dim); }
+  .pane-head .spacer { flex: 1; }
+  .pane .body { flex: 1; overflow-y: auto; }
+
+  .toggle {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; color: var(--fg-dim); cursor: pointer;
+    user-select: none;
+  }
+  .toggle input { accent-color: var(--accent); margin: 0; }
+  .toggle:hover { color: var(--fg-mid); }
+
+  /* agent cards */
+  .agent {
+    padding: 10px 14px 10px; border-bottom: 1px solid var(--bord-soft);
+    position: relative;
+  }
+  .agent::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0;
+    width: 3px; background: var(--bord);
+  }
+  .agent[data-status="running"]::before, .agent[data-status="spawning"]::before { background: var(--warn); }
+  .agent[data-status="done"]::before { background: var(--ok); }
+  .agent[data-status="killed"]::before, .agent[data-status="failed"]::before { background: var(--err); }
+  .agent .top { display: flex; align-items: center; gap: 10px; }
+  .agent .role { color: var(--fg); font-weight: 500; }
+  .agent .depth-mark { color: var(--fg-dim); font-size: 11px; font-family: var(--mono); }
+  .agent .meta {
+    font-size: 11px; color: var(--fg-dim); margin-top: 4px;
+    display: flex; gap: 10px; flex-wrap: wrap;
+  }
+  .agent .id-tag { font-family: var(--mono); }
+
+  /* event stream */
+  .events-body { padding: 4px 0; }
+  .event {
+    display: grid; grid-template-columns: 70px 24px 1fr;
+    gap: 10px; padding: 5px 18px;
+    align-items: baseline;
+    font-size: 12px;
+    border-left: 2px solid transparent;
+    transition: background .1s;
+  }
+  .event:hover { background: var(--bg-2); }
+  .event .ts { color: var(--fg-dim); font-family: var(--mono); font-size: 11px; }
+  .event .icon { color: var(--fg-dim); text-align: center; font-family: var(--mono); }
+  .event .body-row {
+    color: var(--fg-mid); min-width: 0;
+    overflow-wrap: anywhere; line-height: 1.55;
+  }
+  .event .kind {
+    color: var(--fg-mid); font-weight: 500;
+  }
+  .event .agent-tag {
+    color: var(--fg-dim); font-family: var(--mono); font-size: 11px;
+    margin-left: 6px;
+  }
+  .event .text {
+    color: var(--fg); margin-top: 2px;
+    background: var(--bg-2); padding: 6px 10px; border-radius: 4px;
+    font-size: 12px; line-height: 1.5;
+    border-left: 2px solid var(--bord);
+    max-height: 240px; overflow: auto;
+    white-space: pre-wrap;
+  }
+  /* per-kind accents */
+  .event.k-tool .icon { color: var(--accent-2, #c8a2ff); }
+  .event.k-tool .icon::before { content: "⚙"; }
+  .event.k-tool .kind { color: var(--fg); font-weight: 500; }
+  .event.k-tool .target { color: var(--fg-mid); font-family: var(--mono); font-size: 11px; margin-left: 8px; }
+  .event.k-spawn .icon, .event.k-spawn .kind { color: var(--accent); }
+  .event.k-spawn .icon::before { content: "↳"; }
+  .event.k-spawn-batch .icon::before { content: "⇉"; }
+  .event.k-output .icon::before { content: "·"; }
+  .event.k-complete .icon { color: var(--ok); }
+  .event.k-complete .icon::before { content: "✓"; }
+  .event.k-error { border-left-color: var(--err); }
+  .event.k-error .icon, .event.k-error .kind { color: var(--err); }
+  .event.k-error .icon::before { content: "✗"; }
+  .event.k-warn { border-left-color: var(--warn); }
+  .event.k-warn .icon, .event.k-warn .kind { color: var(--warn); }
+  .event.k-warn .icon::before { content: "!"; }
+  .event.k-system .icon::before { content: "○"; }
+  .event.k-done { border-left-color: var(--ok); }
+  .event.k-done .icon, .event.k-done .kind { color: var(--ok); }
+  .event.k-done .icon::before { content: "●"; }
+  .event.k-start .icon { color: var(--accent); }
+  .event.k-start .icon::before { content: "▸"; }
+
+  /* final result */
+  .result {
+    border-top: 1px solid var(--bord); background: var(--bg-2);
+    padding: 16px 22px; max-height: 36vh; overflow-y: auto;
+  }
+  .result .head {
+    display: flex; align-items: center; gap: 10px;
+    margin-bottom: 10px;
+  }
+  .result h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--ok); margin: 0; font-weight: 600;
+  }
+  .result .body-text {
+    color: var(--fg); white-space: pre-wrap;
+    font-size: 13px; line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand"><span class="dot"></span>orchestrator</span>
+  <span class="conn" id="conn">live</span>
+</header>
+<div class="layout">
+  <aside>
+    <div class="launcher">
+      <div class="label">New task</div>
+      <textarea id="task-input" placeholder="Describe what you want done. e.g. 'write a haiku about ravioli to ravioli.txt'"></textarea>
+      <div class="pdir">
+        <input id="project-dir" type="text" placeholder="Project dir (blank = sandbox)" spellcheck="false">
+        <button class="link" type="button" id="use-repo-btn" title="Run agents on the orchestrator's own code">use repo</button>
+      </div>
+      <div class="warn" id="pdir-warn">⚠ agents will have full Edit / Write / Bash access in this directory</div>
+      <div class="row">
+        <button id="run-btn" type="button">Run</button>
+        <label class="toggle" id="force-wrap" style="display:none">
+          <input type="checkbox" id="force-cb">
+          override safety
+        </label>
+        <span class="hint">⌘/ctrl + enter</span>
+        <span class="status" id="run-status"></span>
+      </div>
+    </div>
+    <div class="task-list-header">Tasks</div>
+    <div class="task-list-scroll" id="task-list"></div>
+  </aside>
+  <main id="main">
+    <div class="empty">
+      <div class="big">No task selected</div>
+      <div class="small">Pick a run on the left or start a new one above.</div>
+    </div>
+  </main>
+</div>
+
+<script>
+const state = {
+  selected: null,
+  lastEventTs: 0,
+  rendered: new Set(),  // event ids already in the DOM
+  pollHandle: null,
+  knownTasks: [],
+  showOutput: false,    // show agent_output events (very chatty by default)
+  totalEvents: 0,
+};
+
+function fmtTs(ts) {
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+function fmtElapsed(start, end) {
+  const s = Math.max(0, (end || Date.now()/1000) - start);
+  if (s < 60) return s.toFixed(1) + "s";
+  if (s < 3600) return Math.floor(s/60) + "m " + Math.floor(s%60) + "s";
+  return Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m";
+}
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  if (attrs) for (const k in attrs) {
+    if (k === 'class') e.className = attrs[k];
+    else if (k === 'onclick') e.onclick = attrs[k];
+    else e.setAttribute(k, attrs[k]);
+  }
+  for (const c of children) {
+    if (c == null) continue;
+    e.append(typeof c === 'string' ? document.createTextNode(c) : c);
+  }
+  return e;
+}
+
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + ' -> ' + r.status);
+  return await r.json();
+}
+
+function fmtRelative(ts) {
+  const s = Math.max(0, Date.now()/1000 - ts);
+  if (s < 5) return 'just now';
+  if (s < 60) return Math.floor(s) + 's ago';
+  if (s < 3600) return Math.floor(s/60) + 'm ago';
+  if (s < 86400) return Math.floor(s/3600) + 'h ago';
+  return Math.floor(s/86400) + 'd ago';
+}
+
+async function refreshTaskList() {
+  try {
+    const tasks = await fetchJSON('/api/tasks');
+    state.knownTasks = tasks;
+    const list = document.getElementById('task-list');
+    list.innerHTML = '';
+    for (const t of tasks) {
+      const div = el('div', {
+        class: 'task' + (t.id === state.selected ? ' active' : ''),
+        onclick: () => selectTask(t.id),
+      },
+        el('div', {class: 'desc'}, t.description || '(no description)'),
+        el('div', {class: 'meta'},
+          el('span', {class: 'badge ' + (t.status||'')}, t.status || '?'),
+          t.dispatch_decision ? el('span', {class: 'badge ' + t.dispatch_decision}, t.dispatch_decision.replace('_',' ')) : null,
+          el('span', null, fmtRelative(t.created_at)),
+        ),
+      );
+      list.append(div);
+    }
+    setConn(true);
+  } catch (e) {
+    setConn(false);
+  }
+}
+
+function setConn(live) {
+  const c = document.getElementById('conn');
+  c.className = 'conn ' + (live ? 'live' : 'stale');
+  c.textContent = live ? 'live' : 'disconnected';
+}
+
+async function selectTask(id) {
+  state.selected = id;
+  state.lastEventTs = 0;
+  state.rendered = new Set();
+  state.totalEvents = 0;
+  refreshTaskList();
+  await renderTask(true);
+}
+
+async function renderTask(initial) {
+  if (!state.selected) return;
+  let task;
+  try {
+    task = await fetchJSON('/api/task/' + state.selected);
+    setConn(true);
+  } catch (e) {
+    setConn(false);
+    return;
+  }
+  if (!task || !task.id) return;
+  const main = document.getElementById('main');
+
+  // Header + agents are re-rendered each tick (cheap, low-volume)
+  if (initial || !document.getElementById('task-header')) {
+    main.innerHTML = '';
+    main.append(buildTaskUI(task));
+  } else {
+    document.getElementById('task-header').replaceWith(buildHeader(task));
+    document.getElementById('agents-body').replaceWith(buildAgentsBody(task));
+    if (task.status === 'done' || task.status === 'killed' || task.status === 'failed') {
+      const cur = document.getElementById('result');
+      const next = buildResult(task);
+      if (cur) cur.replaceWith(next);
+      else if (next) main.append(next);
+    }
+  }
+
+  // Append new events
+  const since = state.lastEventTs;
+  let events = [];
+  try {
+    events = await fetchJSON('/api/task/' + state.selected + '/events?since=' + since);
+  } catch {}
+  const evBody = document.getElementById('events-body');
+  if (evBody) {
+    const wasNearBottom = evBody.scrollTop + evBody.clientHeight >= evBody.scrollHeight - 60;
+    for (const e of events) {
+      if (state.rendered.has(e.id)) continue;
+      state.rendered.add(e.id);
+      evBody.append(buildEvent(e));
+      state.lastEventTs = Math.max(state.lastEventTs, e.ts);
+      state.totalEvents++;
+    }
+    const evCount = document.getElementById('events-count');
+    if (evCount) evCount.textContent = state.totalEvents;
+    // Auto-scroll only if user was already at the bottom
+    if (wasNearBottom) evBody.scrollTop = evBody.scrollHeight;
+  }
+}
+
+function buildTaskUI(task) {
+  const wrap = document.createElement('div');
+  wrap.style.display = 'flex';
+  wrap.style.flexDirection = 'column';
+  wrap.style.flex = '1';
+  wrap.style.minHeight = '0';
+  wrap.append(buildHeader(task));
+
+  const panes = el('div', {class: 'panes'},
+    el('div', {class: 'pane agents'},
+      el('div', {class: 'pane-head'},
+        el('h2', null, 'Agents'),
+        el('span', {class: 'count', id: 'agents-count'}, ''),
+      ),
+      el('div', {class: 'body'},
+        buildAgentsBody(task),
+      ),
+    ),
+    el('div', {class: 'pane events'},
+      el('div', {class: 'pane-head'},
+        el('h2', null, 'Events'),
+        el('span', {class: 'count', id: 'events-count'}, '0'),
+        el('span', {class: 'spacer'}),
+        (() => {
+          const lbl = el('label', {class: 'toggle'},
+            (() => {
+              const cb = el('input', {type: 'checkbox'});
+              cb.checked = state.showOutput;
+              cb.addEventListener('change', () => {
+                state.showOutput = cb.checked;
+                document.querySelectorAll('.event.k-output')
+                  .forEach(n => n.style.display = state.showOutput ? '' : 'none');
+              });
+              return cb;
+            })(),
+            'show agent output',
+          );
+          return lbl;
+        })(),
+      ),
+      el('div', {class: 'body events-body', id: 'events-body'}),
+    ),
+  );
+  wrap.append(panes);
+  const r = buildResult(task);
+  if (r) wrap.append(r);
+  return wrap;
+}
+
+function buildHeader(task) {
+  const elapsed = fmtElapsed(task.created_at, task.updated_at);
+  const meta = el('div', {class: 'meta'},
+    el('span', {class: 'badge ' + (task.status||'')}, task.status || '—'),
+    task.dispatch_decision ? el('span', {class: 'badge ' + task.dispatch_decision}, task.dispatch_decision.replace('_',' ')) : null,
+    el('span', {class: 'stat'},
+      el('span', {class: 'num'}, (task.tokens_used||0).toLocaleString()),
+      el('span', {class: 'lbl'}, '/ ' + (task.token_budget||0).toLocaleString() + ' tokens'),
+    ),
+    el('span', {class: 'stat'},
+      el('span', {class: 'num'}, (task.agent_slots_used||0)),
+      el('span', {class: 'lbl'}, '/ ' + (task.agent_slot_budget||0) + ' agents'),
+    ),
+    el('span', {class: 'stat'},
+      el('span', {class: 'num'}, elapsed),
+      el('span', {class: 'lbl'}, 'elapsed'),
+    ),
+    el('span', {class: 'badge plain'}, task.id),
+  );
+  const wrap = el('div', {class: 'task-header', id: 'task-header'},
+    el('div', {class: 'desc'}, task.description || ''),
+    meta,
+  );
+  if (task.project_dir) {
+    wrap.append(el('div', {
+      class: 'meta',
+      style: 'margin-top: 8px; color: var(--warn); font-family: var(--mono); font-size: 11px;',
+    },
+      el('span', null, '📁 project_dir: '),
+      el('span', {style: 'color: var(--fg-mid)'}, task.project_dir),
+    ));
+  }
+  return wrap;
+}
+
+function buildAgentsBody(task) {
+  const body = el('div', {id: 'agents-body'});
+  const agents = task.agents || [];
+  const ac = document.getElementById('agents-count');
+  if (ac) ac.textContent = agents.length || '';
+  for (const a of agents) {
+    body.append(el('div', {class: 'agent', 'data-status': a.status || ''},
+      el('div', {class: 'top'},
+        el('span', {class: 'role'}, a.role),
+        el('span', {class: 'badge ' + (a.status||'')}, a.status || '?'),
+      ),
+      el('div', {class: 'meta'},
+        el('span', {class: 'depth-mark'}, 'depth ' + (a.depth||0)),
+        el('span', null, (a.tokens_used||0).toLocaleString() + ' tok'),
+        el('span', {class: 'id-tag'}, a.id.slice(-6)),
+        a.parent_agent_id ? el('span', {class: 'id-tag'}, '← ' + a.parent_agent_id.slice(-6)) : null,
+      ),
+    ));
+  }
+  if (!agents.length) {
+    body.append(el('div', {class: 'empty', style: 'padding: 24px; min-height: 0; flex: none'},
+      el('div', {class: 'small'}, 'Waiting for first agent…'),
+    ));
+  }
+  return body;
+}
+
+// Categorize event kinds into visual buckets for icons / colors
+function eventKindClass(k) {
+  if (k === 'tool_use') return 'k-tool';
+  if (k === 'agent_output') return 'k-output';
+  if (k === 'spawn_batch') return 'k-spawn-batch';
+  if (k.startsWith('spawn_')) return 'k-spawn';
+  if (k === 'agent_started' || k === 'task_started' || k === 'task_created') return 'k-start';
+  if (k === 'task_done' || k === 'dispatch_complete' || k === 'lead_synthesis_done') return 'k-done';
+  if (k.includes('error') || k === 'monitor_hard_stop' || k === 'spawn_denied') return 'k-error';
+  if (k === 'monitor_advisory' || k === 'monitor_hardstop_downgraded' || k === 'escalate_request') return 'k-warn';
+  if (k.includes('complete')) return 'k-complete';
+  return 'k-system';
+}
+
+function summarizeEvent(kind, payload) {
+  const out = {label: kind.replace(/_/g, ' '), text: ''};
+  switch (kind) {
+    case 'tool_use': {
+      const name = payload.name || '?';
+      const inp = payload.input || {};
+      const target = inp.file_path || inp.path || inp.pattern
+        || inp.command || inp.description || '';
+      out.label = name;
+      out.text = String(target).replace(/\n/g, ' ').slice(0, 200);
+      break;
+    }
+    case 'agent_output': {
+      const t = (payload.text || '').trim();
+      out.text = t;
+      out.label = 'output';
+      break;
+    }
+    case 'spawn_approved':
+      out.label = 'spawn approved';
+      out.text = (payload.role || '') + (payload.depth != null ? '  depth ' + payload.depth : '');
+      break;
+    case 'spawn_request':
+      out.label = 'spawn request';
+      out.text = (payload.role || '') + (payload.task ? ' — ' + payload.task : '');
+      break;
+    case 'spawn_batch':
+      out.label = 'spawn batch';
+      out.text = 'concurrent: ' + (payload.roles || []).join(', ');
+      break;
+    case 'spawn_denied':
+      out.label = 'spawn denied';
+      out.text = (payload.requested_role || '') + ' — ' + (payload.reason || '');
+      break;
+    case 'agent_started':
+      out.label = 'agent started';
+      out.text = payload.role + (payload.depth != null ? '  d' + payload.depth : '');
+      break;
+    case 'dispatch_complete':
+      out.label = 'dispatch complete';
+      out.text = payload.decision || '';
+      break;
+    case 'task_done':
+      out.label = 'task done';
+      out.text = (payload.result || '').slice(0, 400);
+      break;
+    case 'monitor_healthy':
+      out.label = 'monitor: healthy';
+      out.text = payload.summary || '';
+      break;
+    case 'monitor_advisory':
+      out.label = 'monitor advisory';
+      out.text = (payload.concern || '') + ' — ' + (payload.recommendation || '');
+      break;
+    case 'monitor_hard_stop':
+      out.label = 'monitor: HARD STOP';
+      out.text = (payload.reason || '') + ' — ' + (payload.evidence || '');
+      break;
+    case 'task_created':
+      out.label = 'task created';
+      out.text = (payload.description || '').slice(0, 200);
+      break;
+    case 'task_started':
+      out.label = 'task started';
+      break;
+    default:
+      out.text = Object.keys(payload).length ? JSON.stringify(payload).slice(0, 240) : '';
+  }
+  return out;
+}
+
+function buildEvent(e) {
+  let payload = {};
+  try { payload = JSON.parse(e.payload || '{}'); } catch {}
+  const kclass = eventKindClass(e.kind);
+  const {label, text} = summarizeEvent(e.kind, payload);
+
+  const node = el('div', {class: 'event ' + kclass},
+    el('span', {class: 'ts'}, fmtTs(e.ts)),
+    el('span', {class: 'icon'}),  // ::before sets the symbol
+    el('div', {class: 'body-row'},
+      el('span', {class: 'kind'}, label),
+      e.agent_id ? el('span', {class: 'agent-tag'}, e.agent_id.slice(-6)) : null,
+      text ? el('div', {class: 'text'}, text) : null,
+    ),
+  );
+
+  if (kclass === 'k-output' && !state.showOutput) {
+    node.style.display = 'none';
+  }
+  return node;
+}
+
+function buildResult(task) {
+  if (!task.result) return null;
+  return el('div', {class: 'result', id: 'result'},
+    el('div', {class: 'head'},
+      el('h2', null, 'Final result'),
+    ),
+    el('div', {class: 'body-text'}, task.result),
+  );
+}
+
+async function submitTask() {
+  const input = document.getElementById('task-input');
+  const pdirInput = document.getElementById('project-dir');
+  const forceWrap = document.getElementById('force-wrap');
+  const forceCb = document.getElementById('force-cb');
+  const btn = document.getElementById('run-btn');
+  const status = document.getElementById('run-status');
+  const description = input.value.trim();
+  const project_dir = pdirInput.value.trim();
+  const force = !!forceCb.checked;
+  if (!description) {
+    status.className = 'status err';
+    status.textContent = 'empty';
+    return;
+  }
+  btn.disabled = true;
+  status.className = 'status';
+  status.textContent = 'starting…';
+  const before = new Set(state.knownTasks.map(t => t.id));
+  try {
+    const r = await fetch('/api/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({description, project_dir, force}),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      status.className = 'status err';
+      status.textContent = j.error || 'failed';
+      // If blocked by safety, surface the override option.
+      if (j.blocking) {
+        forceWrap.style.display = 'inline-flex';
+        forceCb.checked = false;
+      }
+      btn.disabled = false;
+      return;
+    }
+    status.className = 'status ok';
+    let msg = 'running (pid ' + j.pid + ')';
+    if (j.safety && j.safety.kind === 'dirty') msg += ' — overrode dirty git';
+    else if (j.safety && j.safety.kind === 'not_git') msg += ' — not a git repo';
+    status.textContent = msg;
+    input.value = '';
+    forceWrap.style.display = 'none';
+    forceCb.checked = false;
+    state.autoSelectAfter = before;
+  } catch (e) {
+    status.className = 'status err';
+    status.textContent = 'network error';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('run-btn').addEventListener('click', submitTask);
+document.getElementById('task-input').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    submitTask();
+  }
+});
+
+const pdirInputEl = document.getElementById('project-dir');
+const pdirWarn = document.getElementById('pdir-warn');
+pdirInputEl.addEventListener('input', () => {
+  pdirWarn.classList.toggle('show', !!pdirInputEl.value.trim());
+});
+
+document.getElementById('use-repo-btn').addEventListener('click', async () => {
+  try {
+    const cfg = await fetchJSON('/api/config');
+    pdirInputEl.value = cfg.repo_dir || '';
+    pdirWarn.classList.toggle('show', !!pdirInputEl.value);
+    pdirInputEl.focus();
+  } catch {}
+});
+
+async function tick() {
+  await refreshTaskList();
+  // If we just launched a task, auto-select it once it appears in the list.
+  if (state.autoSelectAfter) {
+    const newTask = state.knownTasks.find(t => !state.autoSelectAfter.has(t.id));
+    if (newTask) {
+      state.autoSelectAfter = null;
+      selectTask(newTask.id);
+      return;  // selectTask kicks the next render
+    }
+  }
+  if (state.selected) await renderTask(false);
+  state.pollHandle = setTimeout(tick, 1500);
+}
+tick();
+</script>
+</body>
+</html>
+"""
+
+
+# ============================================================================
+# HTTP handler
+# ============================================================================
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        # Quieter: skip per-request console logging
+        pass
+
+    def _send(self, status: int, body: bytes, ctype: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, obj) -> None:
+        body = json.dumps(obj, default=str).encode("utf-8")
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _send_html(self, html: str) -> None:
+        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _send_404(self) -> None:
+        self._send(404, b"not found\n", "text/plain; charset=utf-8")
+
+    def do_GET(self) -> None:
+        url = urlparse(self.path)
+        path = url.path
+        qs = parse_qs(url.query)
+
+        if path in ("/", "/index.html"):
+            self._send_html(INDEX_HTML)
+            return
+
+        if path == "/api/config":
+            self._send_json({
+                "repo_dir": str(Path(__file__).resolve().parent),
+            })
+            return
+
+        if path == "/api/tasks":
+            self._send_json(list_tasks())
+            return
+
+        if path.startswith("/api/task/"):
+            rest = path[len("/api/task/"):]
+            if "/events" in rest:
+                task_id, _ = rest.split("/events", 1)
+                since = float(qs.get("since", ["0"])[0] or 0)
+                self._send_json(get_events(task_id, since=since))
+                return
+            task_id = rest.rstrip("/")
+            self._send_json(get_task_summary(task_id))
+            return
+
+        self._send_404()
+
+    def do_POST(self) -> None:
+        url = urlparse(self.path)
+        if url.path != "/api/run":
+            self._send_404()
+            return
+
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            self._send(400, b'{"error":"invalid json"}',
+                       "application/json; charset=utf-8")
+            return
+
+        description = (body.get("description") or "").strip()
+        if not description:
+            self._send(400, b'{"error":"description required"}',
+                       "application/json; charset=utf-8")
+            return
+
+        project_dir = (body.get("project_dir") or "").strip()
+        force = bool(body.get("force"))
+        self._send_json(launch_run(description, project_dir=project_dir,
+                                   force=force))
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    args = p.parse_args()
+
+    if not DB_PATH.exists():
+        print(f"note: {DB_PATH} does not exist yet — run a task first via run.py")
+
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}/"
+    print(f"orchestrator viewer → {url}")
+    print("ctrl-c to stop")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

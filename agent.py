@@ -17,10 +17,12 @@ Reference: claude code CLI flags
   --print / -p           non-interactive mode
   --output-format        text | json | stream-json
   --append-system-prompt append to the system prompt
-  --tools                restrict which built-in tools the agent can see
-                         (use "" to disable all). NOTE: not --allowedTools;
-                         that flag controls permission auto-approval, not
-                         tool visibility.
+  --tools                restrict which built-in tools the agent CAN SEE
+                         (use "" to disable all)
+  --allowedTools         which tool invocations skip the permission prompt
+                         (in -p mode there's no human to approve, so tools
+                         the agent should be able to actually USE must be
+                         listed here, not just in --tools)
   --model                sonnet | opus | haiku
 """
 import asyncio
@@ -35,19 +37,45 @@ from store import update_agent, log_event, get_agent
 from roles import get_role
 
 
-SPAWN_RE = re.compile(r"SPAWN_REQUEST:\s*(\{.*\})")
-SPAWN_BATCH_RE = re.compile(r"SPAWN_BATCH:\s*(\[.*\])")
+# Text-only protocol markers (no JSON) — keep regex.
 COMPLETE_RE = re.compile(r"TASK_COMPLETE:\s*(.*)", re.DOTALL)
-COMPLEXITY_RE = re.compile(r"COMPLEXITY_UPDATE:\s*(\{.*\})")
-ESCALATE_RE = re.compile(r"ESCALATE:\s*(\{.*\})")
-# Dispatcher protocols
 FAST_PATH_RE = re.compile(r"FAST_PATH:\s*(.*)", re.DOTALL)
-SOLO_DECISION_RE = re.compile(r"SOLO:\s*(\{.*\})", re.DOTALL)
-TEAM_DECISION_RE = re.compile(r"TEAM:\s*(\{.*\})", re.DOTALL)
-# Monitor protocols
 MONITOR_HEALTHY_RE = re.compile(r"HEALTHY:\s*(.*)", re.DOTALL)
-MONITOR_ADVISORY_RE = re.compile(r"ADVISORY:\s*(\{.*\})", re.DOTALL)
-MONITOR_HARD_STOP_RE = re.compile(r"HARD_STOP:\s*(\{.*\})", re.DOTALL)
+
+
+def _extract_json_after(text: str, marker: str, opener: str):
+    """Find `marker` in text, then return the first parseable JSON value
+    starting after it. Skips whitespace and ```json``` code fences. Returns
+    the parsed value or None if not present / unparseable.
+
+    More forgiving than a single regex: handles code fences, preambles,
+    and trailing text after the JSON."""
+    idx = text.find(marker)
+    if idx < 0:
+        return None
+    rest = text[idx + len(marker):]
+    j = 0
+    n = len(rest)
+    # Walk forward to the opener, skipping whitespace and code fences.
+    while j < n:
+        ch = rest[j]
+        if ch.isspace():
+            j += 1
+            continue
+        if rest[j:j+3] == "```":
+            j += 3
+            # Skip the optional language tag (json, javascript, etc.)
+            while j < n and rest[j].isalpha():
+                j += 1
+            continue
+        break
+    if j >= n or rest[j] != opener:
+        return None
+    try:
+        value, _consumed = json.JSONDecoder().raw_decode(rest[j:])
+        return value
+    except json.JSONDecodeError:
+        return None
 
 
 @dataclass
@@ -90,10 +118,14 @@ class Agent:
         ]
         tools = cfg.get("allowed_tools", [])
         if tools:
-            cmd += ["--tools", ",".join(tools)]
+            # --tools controls visibility; --allowedTools controls
+            # auto-approval. In -p mode there's no human to approve a
+            # prompt, so without --allowedTools the agent would see the
+            # tool but stall when trying to invoke it.
+            joined = ",".join(tools)
+            cmd += ["--tools", joined, "--allowedTools", joined]
         else:
-            # No tools — pure reasoning agent. --tools "" is the documented
-            # mechanism to disable all built-in tools.
+            # No tools — pure reasoning agent. Nothing to auto-approve.
             cmd += ["--tools", ""]
         return cmd
 
@@ -171,10 +203,21 @@ class Agent:
                                   + usage.get("output_tokens", 0))
 
         if et == "assistant":
-            # Assistant text output — what the agent is "saying"
+            # Assistant output — what the agent is "saying" or doing.
             content = evt.get("message", {}).get("content", [])
             for block in content:
-                if block.get("type") == "text":
+                bt = block.get("type")
+                if bt == "tool_use":
+                    yield AgentMessage(
+                        "tool_use", "",
+                        {"name": block.get("name", "?"),
+                         "input": block.get("input", {}),
+                         "tool_use_id": block.get("id", "")},
+                    )
+                    continue
+                if bt != "text":
+                    continue
+                if True:  # original "text" handler below
                     text = block.get("text", "")
                     self._output_buffer.append(text)
                     log_event("agent_output", task_id=self.task_id,
@@ -182,72 +225,37 @@ class Agent:
                               payload={"text": text[:1000]})
 
                     # Check for protocol messages. Order matters:
-                    # more-specific patterns (BATCH, dispatcher, monitor)
-                    # come before generic SPAWN_REQUEST / TASK_COMPLETE.
-                    if m := SPAWN_BATCH_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            if not isinstance(data, list):
-                                raise ValueError("SPAWN_BATCH must be a JSON array")
+                    # SPAWN_BATCH (array) before SPAWN_REQUEST (object);
+                    # more-specific markers before generic ones.
+                    if (data := _extract_json_after(text, "SPAWN_BATCH:", "[")) is not None:
+                        if isinstance(data, list):
                             yield AgentMessage("spawn_batch", text,
                                                {"requests": data})
-                        except (json.JSONDecodeError, ValueError) as e:
+                        else:
                             yield AgentMessage("error",
-                                f"malformed SPAWN_BATCH: {e}")
-                    elif m := SPAWN_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("spawn_request", text, data)
-                        except json.JSONDecodeError:
-                            yield AgentMessage("error",
-                                f"malformed SPAWN_REQUEST: {m.group(1)[:200]}")
-                    elif m := ESCALATE_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("escalate", text, data)
-                        except json.JSONDecodeError:
-                            yield AgentMessage("error",
-                                f"malformed ESCALATE: {m.group(1)[:200]}")
+                                "malformed SPAWN_BATCH: not a JSON array")
+                    elif (data := _extract_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
+                        yield AgentMessage("spawn_request", text, data)
+                    elif (data := _extract_json_after(text, "ESCALATE:", "{")) is not None:
+                        yield AgentMessage("escalate", text, data)
                     # Dispatcher decisions
-                    elif m := SOLO_DECISION_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("dispatch_solo", text, data)
-                        except json.JSONDecodeError:
-                            yield AgentMessage("error",
-                                f"malformed SOLO decision: {m.group(1)[:200]}")
-                    elif m := TEAM_DECISION_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("dispatch_team", text, data)
-                        except json.JSONDecodeError:
-                            yield AgentMessage("error",
-                                f"malformed TEAM decision: {m.group(1)[:200]}")
+                    elif (data := _extract_json_after(text, "SOLO:", "{")) is not None:
+                        yield AgentMessage("dispatch_solo", text, data)
+                    elif (data := _extract_json_after(text, "TEAM:", "{")) is not None:
+                        yield AgentMessage("dispatch_team", text, data)
                     elif m := FAST_PATH_RE.search(text):
                         yield AgentMessage("dispatch_fast_path",
                                            m.group(1).strip())
                     # Monitor decisions
-                    elif m := MONITOR_HARD_STOP_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("monitor_hard_stop", text, data)
-                        except json.JSONDecodeError:
-                            pass
-                    elif m := MONITOR_ADVISORY_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("monitor_advisory", text, data)
-                        except json.JSONDecodeError:
-                            pass
+                    elif (data := _extract_json_after(text, "HARD_STOP:", "{")) is not None:
+                        yield AgentMessage("monitor_hard_stop", text, data)
+                    elif (data := _extract_json_after(text, "ADVISORY:", "{")) is not None:
+                        yield AgentMessage("monitor_advisory", text, data)
                     elif m := MONITOR_HEALTHY_RE.search(text):
                         yield AgentMessage("monitor_healthy",
                                            m.group(1).strip())
-                    elif m := COMPLEXITY_RE.search(text):
-                        try:
-                            data = json.loads(m.group(1))
-                            yield AgentMessage("complexity", text, data)
-                        except json.JSONDecodeError:
-                            pass
+                    elif (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
+                        yield AgentMessage("complexity", text, data)
                     elif m := COMPLETE_RE.search(text):
                         yield AgentMessage("complete", m.group(1).strip())
                     else:

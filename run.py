@@ -6,6 +6,10 @@ Optional env vars:
     TOKEN_BUDGET=500000
     AGENT_SLOTS=10
     MAX_DEPTH=3
+    PROJECT_DIR=/path/to/repo   # if set, agents work in this real
+                                # directory instead of an isolated sandbox.
+                                # Use for self-improvement / on-repo tasks.
+                                # Agents have full Edit/Write/Bash here.
 """
 import asyncio
 import os
@@ -22,12 +26,16 @@ def main() -> int:
 
     description = sys.argv[1]
 
+    project_dir_raw = os.environ.get("PROJECT_DIR", "").strip()
+    project_dir = Path(project_dir_raw).resolve() if project_dir_raw else None
+
     cfg = CoordinatorConfig(
         token_budget=int(os.environ.get("TOKEN_BUDGET", 500_000)),
         agent_slot_budget=int(os.environ.get("AGENT_SLOTS", 10)),
         max_depth=int(os.environ.get("MAX_DEPTH", 3)),
         workspace_root=Path(os.environ.get(
             "WORKSPACE_ROOT", "/tmp/orchestrator-workspaces")),
+        project_dir=project_dir,
     )
 
     print(f"┌─ orchestrator ─────────────────────────────────────")
@@ -35,6 +43,9 @@ def main() -> int:
     print(f"│ tokens:  {cfg.token_budget:,}")
     print(f"│ slots:   {cfg.agent_slot_budget}")
     print(f"│ depth:   {cfg.max_depth}")
+    if project_dir:
+        print(f"│ project: {project_dir}")
+        print(f"│ ⚠  agents have full write/exec access in this dir")
     print(f"└────────────────────────────────────────────────────")
 
     coord = Coordinator(config=cfg)

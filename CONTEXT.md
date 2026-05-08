@@ -64,6 +64,31 @@ SQLite via `store.py` — that event log is the source of truth.
 | `roles.py`       | Static roles + dynamic lead/solo builders   | ~350 |
 | `store.py`       | SQLite schema + event log                   | ~200 |
 
+## Self-improvement readiness (2026-05-08)
+
+The system is now considered **usable for bounded SOLO self-improvement
+tasks** on a real project directory. To use:
+
+1. Set `PROJECT_DIR` env var (or paste the path / click "use repo" in
+   the dashboard launcher).
+2. Commit or stash any uncommitted work in that dir — the dashboard
+   will block dirty-repo launches by default.
+3. Submit a small, well-bounded task via the dashboard or
+   `python run.py "..."`.
+4. Watch the events stream — you'll see `tool_use` events showing
+   which files the agent reads, edits, writes, and which Bash commands
+   it runs.
+5. When the run completes, `git diff` to review the agent's changes;
+   commit or revert as appropriate.
+
+**What's still NOT recommended for self-improvement:**
+- TEAM mode — works mechanically but is overkill and harder to review
+  than SOLO for incremental edits. Use SOLO.
+- Large refactors — the SOLO agent doesn't share this conversation's
+  context; it operates from the task description alone.
+- Anything not easily reverted — see git safety check, but ultimately
+  the user is the safety net.
+
 ## What's actually built
 
 - ✅ Dispatcher with three decision paths (FAST_PATH / SOLO / TEAM)
@@ -97,10 +122,23 @@ These are open. See "The 12-item issue list" below for the full picture.
 - ❌ Auto-promotion when a solo agent ESCALATEs — currently surfaces
   partial output and stops. Should re-run dispatcher with context.
 
-- ❌ Child results piped back to parent — when a sub-agent finishes,
-  its output is logged but not re-prompted into the parent. The parent
-  has to infer success from the event log. Real fix needs multi-turn
-  Claude Code, not one-shot `-p`.
+- ✅ Child results piped back to parent (lead synthesis pass) —
+  **LANDED 2026-05-08**. After all children of a lead spawn complete,
+  if the lead exited without `TASK_COMPLETE` (the common case in `-p`
+  mode), the coordinator re-spawns the lead's role with a synthesis
+  prompt containing the children's outputs and produces a real final
+  answer. Implemented via `_synthesize_lead` in `coordinator.py`; gated
+  by `_is_synthesis_round` to prevent infinite loops. Verified: a
+  TEAM run for a 2-coder Python project now ends with a real summary
+  ("Agent A delivered tokenize.py..., Agent B delivered wordstats.py...")
+  instead of the lead's pre-spawn SPAWN_BATCH JSON.
+
+  Caveat: the synth lead has no tools (it's a pure-reasoning role), so
+  it can hallucinate work that no specialist actually did (e.g. "I wrote
+  the README" when no writer was assigned). Mitigated by a strict synth
+  prompt that says "Do NOT invent or infer work the specialists did
+  not explicitly report." Stronger fix would be giving the synth a
+  Read tool to verify outputs on disk; deferred.
 
 - ❌ Web dashboard. Terminal output only.
 
@@ -127,12 +165,15 @@ These are open. See "The 12-item issue list" below for the full picture.
    restrictor. It is not — `--allowedTools` controls *which tool
    invocations skip the permission prompt*. The flag that controls
    tool *visibility* is `--tools <tools...>`. **FIXED 2026-05-07** in
-   `agent.py._build_command`: replaced both branches with `--tools`.
-   The `allowed_tools` field name in `roles.py` is kept (it still
-   describes the intent — which tools the agent is allowed to use).
-   The roles.py docstring was updated to reflect that the field is
-   plumbed to `--tools`, not `--allowedTools`. End-to-end
-   verification deferred to item 4.
+   `agent.py._build_command`. Initial fix used `--tools` only, but the
+   SOLO smoke test surfaced that this isn't enough: in `-p` mode the
+   agent saw the tool but stalled when invoking it because there's no
+   human to approve the permission prompt. Final fix: pass BOTH
+   `--tools` AND `--allowedTools` with the same comma-joined list, so
+   listed tools are both visible AND auto-approved. The no-tools
+   branch passes only `--tools ""` (no auto-approval needed since
+   nothing is callable).
+   **VERIFIED end-to-end 2026-05-07** by SOLO smoke test (see item 4).
 3. ~~**Stream-json event format assumed.**~~ **VERIFIED 2026-05-07**
    by capturing real stream-json output from `claude -p ... --verbose`.
    The structure `agent.py._handle_event` parses is correct:
@@ -178,21 +219,113 @@ These are open. See "The 12-item issue list" below for the full picture.
       Fix: explicitly close stdout/stderr transports in `Agent.kill()`
       or use `_proc.communicate()` style cleanup.
 
-   d. Only the FAST_PATH branch was exercised. SOLO and TEAM paths
-      (where the `--tools` fix from item 2 actually matters) remain
-      unverified. Suggested next run: a slightly bigger task that the
-      dispatcher will route SOLO, like "summarize what this repo does
-      in two sentences."
+   d. ~~Only the FAST_PATH branch was exercised.~~ **SOLO branch also
+      verified 2026-05-07.** Task: "create a file called fib.txt in
+      your current working directory containing the first 10
+      Fibonacci numbers, one per line, then read the file back to
+      verify it." Dispatcher routed SOLO; `solo_coder` agent spawned;
+      Write + Read invoked successfully; `TASK_COMPLETE` emitted;
+      final output returned. File present at
+      `$TEMP/orchestrator-workspaces/task_*/agent_*/fib.txt` with
+      correct contents.
+
+      Two issues surfaced and fixed during the SOLO test:
+      - **Dispatcher misclassified side-effect tasks as FAST_PATH.**
+        The original prompt described FAST_PATH as "trivial tasks";
+        the dispatcher interpreted that as "I'll handle it" and
+        emitted reassuring text without doing the work. FAST_PATH
+        actually means "no agent runs, my text IS the answer."
+        **FIXED in `roles.py`**: dispatcher prompt now explicitly
+        forbids FAST_PATH for tasks involving file writes, code
+        execution, network access, or any side effect.
+      - **`--tools` alone wasn't enough** (see item 2). The `-p`
+        agent saw the tool but couldn't invoke it without a human to
+        approve. **FIXED in `agent.py`**: pass BOTH `--tools` and
+        `--allowedTools`.
+
+      **TEAM branch also verified 2026-05-07** with task: "Build a
+      tiny Python project with three INDEPENDENT modules
+      (tokenize.py, wordstats.py, format.py) plus tests and a
+      creative README, fully parallelizable." Dispatcher correctly
+      routed TEAM with `available_specialists: ["coder", "writer"]`.
+      Lead emitted SPAWN_BATCH of 4 children (3 coder + 1 writer);
+      all spawned and ran in parallel; each produced real files
+      (tokenize.py, test_tokenize.py, wordstats.py, test_wordstats.py,
+      format.py, test_format.py, README.md) and ran their tests.
+      7 agents total in the run (dispatcher + lead + 4 specialists +
+      1 monitor wake).
+
+      **Two real bugs fixed during the TEAM smoke test:**
+
+      i. `build_lead_role` in `roles.py` did not put the
+         `available_specialists` list into the lead's system prompt.
+         The lead saw only a generic protocol example using "researcher"
+         and improvised role names like `implementer_tokenize`,
+         `writer_readme` — none in `ROLES`. `_spawn_agent` rejected
+         them all with `spawn_denied`, the batch silently produced
+         `[spawn denied]` results, and the run returned the lead's
+         pre-spawn text as the final answer. **FIXED**: lead's prompt
+         now contains "AVAILABLE SPECIALISTS (use these EXACT role
+         names): coder, writer, ...".
+
+      ii. Regexes in `agent.py` (`SPAWN_RE`, `SPAWN_BATCH_RE`,
+         `COMPLEXITY_RE`, `ESCALATE_RE`) were missing `re.DOTALL`.
+         The lead's pretty-printed multi-line JSON SPAWN_BATCH never
+         matched `\[.*\]` because `.` excludes newlines by default.
+         Pretty-printed JSON fell through as text, coordinator never
+         saw the spawn event. This is **the issue #5 failure mode**
+         — confirmed real, partially fixed for the multi-line case.
+         **FIXED**: added `re.DOTALL` to all four regexes. Code-fence
+         and preamble handling (the rest of issue #5) still
+         outstanding.
+
+      **Architectural limitation (NOT fixed, was already documented):**
+      The lead in `-p` mode is one-shot. After emitting SPAWN_BATCH,
+      its claude code subprocess exits. Even with children spawning
+      and producing work correctly, the lead never sees their output
+      to aggregate, so the final result returned to the user is the
+      lead's pre-spawn text (the SPAWN_BATCH JSON itself). The actual
+      deliverables exist on disk in the lead's workdir — they're not
+      lost — but the user doesn't get a clean summary. This is the
+      "Child results piped back to parent" item in the not-built list
+      and remains the most important open architectural improvement.
 
 ### Reliability — will work intermittently, needs hardening
 
-5. **Models don't reliably follow protocol formats.** Regexes will miss
-   `SPAWN_REQUEST` lines in code fences, with preambles, or split
-   across lines. Need forgiving parsers and / or a retry-with-stricter-
-   prompt mechanism.
-6. **Dispatcher likely biases toward TEAM.** "Default to less structure"
-   in the prompt won't be enough. Needs concrete negative examples
-   tuned from real misclassifications.
+5. ~~**Models don't reliably follow protocol formats.**~~ **FIXED
+   2026-05-08** in `agent.py` via `_extract_json_after(text, marker,
+   opener)`: locates the marker, skips whitespace and ```json``` code
+   fences, then uses `json.JSONDecoder().raw_decode` to consume
+   exactly one JSON value. Tolerant of preambles before the marker,
+   code fences around the JSON, and trailing text after it. Used for
+   SPAWN_BATCH, SPAWN_REQUEST, ESCALATE, dispatcher SOLO/TEAM, and
+   monitor ADVISORY/HARD_STOP. Text-only markers (FAST_PATH,
+   HEALTHY, TASK_COMPLETE) keep their regexes since they aren't JSON.
+
+   Separately, also addressed: the **dispatcher sometimes drops the
+   `FAST_PATH:` prefix entirely** when it gets distracted by tool
+   use. Two-layer fix landed 2026-05-08:
+   - Prompt strengthening in `roles.py`: dispatcher prompt now says
+     "REQUIRED FORMAT — do not deviate" and explicitly notes the user
+     receives nothing if the prefix is omitted.
+   - Coordinator fallback in `coordinator.py._run_dispatcher`: if
+     the dispatcher's stream ends with no protocol decision but
+     `agent.full_output` is non-empty, treat the raw output as a
+     FAST_PATH answer and log a `dispatcher_no_marker_fallback`
+     event. Verified by re-running the on-repo README task that
+     previously failed with "[dispatcher returned no decision]"
+     — answer now delivers correctly.
+6. **Dispatcher classification bias** — empirically the dispatcher
+   biases toward **FAST_PATH**, not TEAM. "Default to less structure"
+   plus the original loose FAST_PATH definition meant the dispatcher
+   short-circuited side-effect tasks ("write a file containing X") to
+   FAST_PATH and emitted reassuring text without doing the work.
+   **PARTIAL FIX 2026-05-07** in `roles.py` dispatcher prompt: added
+   explicit "NEVER FAST_PATH if the task requires file writes / code
+   execution / network / side effects" rule. After this change, the
+   Fibonacci-write task correctly routes SOLO. Still needs broader
+   testing — TEAM-vs-SOLO threshold and edge cases (ambiguous tasks,
+   tasks where dispatcher half-knows the answer) untuned.
 7. **Monitor on Haiku snapshots is a partial safeguard.** Catches
    obvious failures (stuck loop, runaway tokens), misses subtle ones
    (confidently wrong work). Don't oversell what it does.

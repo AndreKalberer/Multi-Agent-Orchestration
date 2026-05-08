@@ -46,6 +46,11 @@ class CoordinatorConfig:
     monitor_interval: float = 90.0           # seconds between monitor wakes
     monitor_advisory_threshold: int = 1      # how many advisories before HARD_STOP is allowed
     workspace_root: Path = Path("/tmp/orchestrator-workspaces")
+    # If set, ALL agents on this run use this directory as their working
+    # directory instead of an isolated empty workdir under workspace_root.
+    # Use this to point the orchestrator at a real codebase ("self-
+    # improvement" mode). Agents have full Edit/Write/Bash access here.
+    project_dir: Optional[Path] = None
 
 
 @dataclass
@@ -83,6 +88,10 @@ class Coordinator:
     async def run_task(self, description: str) -> str:
         init_db()
         self.config.workspace_root.mkdir(parents=True, exist_ok=True)
+        if self.config.project_dir is not None:
+            if not self.config.project_dir.is_dir():
+                raise ValueError(
+                    f"project_dir does not exist: {self.config.project_dir}")
 
         self._task_id = create_task(
             description=description,
@@ -92,7 +101,9 @@ class Coordinator:
         )
         update_task(self._task_id, status="dispatching")
         log_event("task_started", task_id=self._task_id,
-                  payload={"description": description})
+                  payload={"description": description,
+                           "project_dir": str(self.config.project_dir)
+                                          if self.config.project_dir else None})
 
         # Step 1: dispatch
         decision_kind, decision_data = await self._run_dispatcher(description)
@@ -157,22 +168,35 @@ class Coordinator:
                     {"answer": "[dispatcher failed to start; cannot run]"})
 
         agent = self._active_agents[agent_id]
+        decided = False
         decision = ("fast_path", {"answer": "[dispatcher returned no decision]"})
         async for msg in agent.stream():
             self._render_message(agent, msg)
             if msg.kind == "dispatch_fast_path":
                 decision = ("fast_path", {"answer": msg.content})
+                decided = True
                 break
             elif msg.kind == "dispatch_solo":
                 decision = ("solo", msg.data)
+                decided = True
                 break
             elif msg.kind == "dispatch_team":
                 decision = ("team", msg.data)
+                decided = True
                 break
             elif msg.kind == "error":
                 log_event("dispatcher_error", task_id=self._task_id,
                           agent_id=agent_id,
                           payload={"text": msg.content[:500]})
+
+        # Fallback: dispatcher produced text but forgot the protocol marker.
+        # Common when it gets distracted by tool use. Don't lose the work —
+        # treat the raw output as a FAST_PATH answer.
+        if not decided and agent.full_output.strip():
+            decision = ("fast_path", {"answer": agent.full_output.strip()})
+            log_event("dispatcher_no_marker_fallback",
+                      task_id=self._task_id, agent_id=agent_id,
+                      payload={"output_preview": agent.full_output[:300]})
 
         # Account for dispatcher tokens
         update_agent(agent_id, tokens_used=agent.tokens_used)
@@ -287,7 +311,11 @@ class Coordinator:
             task_id=self._task_id, role=role, depth=depth,
             parent_agent_id=parent_agent_id,
         )
-        workdir = self.config.workspace_root / self._task_id / agent_id
+        if self.config.project_dir is not None:
+            # Self-improvement mode: every agent shares the project directory.
+            workdir = self.config.project_dir
+        else:
+            workdir = self.config.workspace_root / self._task_id / agent_id
         update_agent(agent_id, workdir=str(workdir))
 
         log_event("spawn_approved", task_id=self._task_id,
@@ -312,9 +340,20 @@ class Coordinator:
     # ============================================================
     # Driving an agent — consume its stream, handle protocol
     # ============================================================
-    async def _drive_agent(self, agent_id: str) -> str:
+    async def _drive_agent(self, agent_id: str,
+                           _is_synthesis_round: bool = False) -> str:
+        """Consume an agent's protocol stream and return its final output.
+
+        If the agent is a lead that spawned children but didn't emit
+        TASK_COMPLETE (the common case in -p mode, where the lead's
+        subprocess exits after its first turn), re-spawn the lead once
+        with the children's outputs so it can synthesize a final answer.
+        `_is_synthesis_round` prevents infinite loops — the synthesis
+        re-spawn is itself a non-synthesizing run.
+        """
         agent = self._active_agents[agent_id]
         final = ""
+        spawn_results: list[tuple[str, str]] = []
 
         async for msg in agent.stream():
             if self._hard_stop_reason:
@@ -346,6 +385,7 @@ class Coordinator:
                 )
                 if child_id:
                     child_result = await self._drive_agent(child_id)
+                    spawn_results.append((child_id, child_result))
                     log_event("child_completed", task_id=self._task_id,
                               agent_id=agent_id,
                               payload={"child_agent_id": child_id,
@@ -370,13 +410,17 @@ class Coordinator:
                     res = await self._drive_agent(cid)
                     return (cid, res)
 
-                results = await asyncio.gather(
+                batch = await asyncio.gather(
                     *(_spawn_and_drive(r) for r in requests),
                     return_exceptions=True,
                 )
+                # Filter out exceptions — they leave just (id, output) tuples
+                for item in batch:
+                    if isinstance(item, tuple) and len(item) == 2:
+                        spawn_results.append(item)
                 log_event("batch_completed", task_id=self._task_id,
                           agent_id=agent_id,
-                          payload={"count": len(results)})
+                          payload={"count": len(batch)})
 
             elif msg.kind == "escalate":
                 # A solo agent realized the task is bigger. Log and stop —
@@ -398,6 +442,14 @@ class Coordinator:
                 if score is not None:
                     update_task(self._task_id, complexity_score=score)
 
+            elif msg.kind == "tool_use":
+                # Log every tool invocation so the dashboard can show
+                # "Edit foo.py" / "Bash <cmd>" inline. Useful for any run
+                # but essential for self-improvement runs.
+                log_event("tool_use", task_id=self._task_id, agent_id=agent_id,
+                          payload={"name": msg.data.get("name"),
+                                   "input": msg.data.get("input", {})})
+
             elif msg.kind == "error":
                 log_event("error", task_id=self._task_id, agent_id=agent_id,
                           payload={"text": msg.content[:1000]})
@@ -406,7 +458,89 @@ class Coordinator:
         task = get_task(self._task_id)
         update_task(self._task_id,
                     tokens_used=task["tokens_used"] + agent.tokens_used)
+
+        # ----- Lead synthesis pass -----
+        # If a lead spawned children but didn't TASK_COMPLETE (common in
+        # one-shot -p mode where the lead's process exits after emitting
+        # SPAWN_BATCH), re-spawn it once with the children's outputs so it
+        # can synthesize a final answer the user actually wants to read.
+        if (not _is_synthesis_round
+                and not final
+                and spawn_results
+                and self._is_lead(agent.role)
+                and not self._hard_stop_reason):
+            synth_result = await self._synthesize_lead(agent, spawn_results)
+            if synth_result:
+                final = synth_result
+
         return final or agent.full_output
+
+    def _is_lead(self, role: str) -> bool:
+        cfg = self._dynamic_roles.get(role)
+        return bool(cfg and cfg.get("_dynamic") and cfg.get("can_request_agents"))
+
+    async def _synthesize_lead(
+        self,
+        original: Agent,
+        spawn_results: list[tuple[str, str]],
+    ) -> str:
+        """Re-spawn the lead with the children's outputs and return the
+        synthesized TASK_COMPLETE. Re-uses the same dynamic role config so
+        the prompt / model / tools stay consistent. Treats this as a
+        synthesis round (no further re-spawning)."""
+        children_block = "\n\n".join(
+            f"--- output from child {cid[-6:]} ---\n{(out or '').strip()[:4000]}"
+            for cid, out in spawn_results
+        )
+        # When project_dir is set, give the synth lead Read/Grep/Glob so it
+        # can verify the children's claims against the actual filesystem.
+        # In sandbox mode this would be useless (children's files live in
+        # their own subdirs, which the synth can't see anyway).
+        synth_role_name = original.role + "__synth"
+        synth_cfg = dict(self._dynamic_roles.get(original.role, {}))
+        if self.config.project_dir is not None:
+            synth_cfg["allowed_tools"] = ["Read", "Grep", "Glob"]
+        else:
+            synth_cfg["allowed_tools"] = []
+        synth_cfg["can_request_agents"] = []  # synth never spawns
+        self._dynamic_roles[synth_role_name] = synth_cfg
+
+        verify_block = (
+            "You also have Read/Grep/Glob tools — you may use them to "
+            "verify which files actually exist before claiming work was "
+            "done. If a specialist claimed a file but it isn't on disk, "
+            "say so explicitly.\n\n"
+            if self.config.project_dir is not None else ""
+        )
+        synth_prompt = (
+            "Your specialist agents have completed their assigned subtasks. "
+            "Their reported outputs are shown below.\n\n"
+            "Your job NOW: synthesize a single coherent final answer for "
+            "the user describing ONLY what the specialists actually said "
+            "they produced. Do NOT spawn more agents. Do NOT invent or "
+            "infer work that the specialists did not explicitly report. "
+            f"{verify_block}"
+            "If the original task asked for items not covered by any "
+            "specialist's output, say so explicitly (e.g. 'No agent was "
+            "assigned to write the README, so it was not produced.').\n\n"
+            "End your response with exactly:\n"
+            "  TASK_COMPLETE: <your synthesis>\n\n"
+            f"=== CHILDREN OUTPUTS ===\n{children_block}\n=== END ==="
+        )
+        log_event("lead_synthesis_started", task_id=self._task_id,
+                  agent_id=original.agent_id,
+                  payload={"children": [c[-6:] for c, _ in spawn_results]})
+        synth_id = await self._spawn_agent(
+            role=synth_role_name, prompt=synth_prompt,
+            depth=original.depth, parent_agent_id=original.parent_agent_id,
+        )
+        if not synth_id:
+            return ""
+        result = await self._drive_agent(synth_id, _is_synthesis_round=True)
+        log_event("lead_synthesis_done", task_id=self._task_id,
+                  agent_id=original.agent_id,
+                  payload={"result_preview": (result or "")[:500]})
+        return result
 
     # ============================================================
     # Monitor loop — runs in parallel with execution
@@ -543,6 +677,18 @@ class Coordinator:
             text = msg.content.strip()
             if text:
                 print(f"{prefix} {text[:300]}")
+        elif msg.kind == "tool_use":
+            name = msg.data.get("name", "?")
+            inp = msg.data.get("input", {}) or {}
+            # Concise per-tool summary (file path for Read/Write/Edit,
+            # command for Bash, etc).
+            target = (inp.get("file_path") or inp.get("path")
+                      or inp.get("pattern") or inp.get("command")
+                      or inp.get("description") or "")
+            target = str(target).replace("\n", " ")
+            if len(target) > 90:
+                target = target[:87] + "…"
+            print(f"{prefix} ⚙ {name}{('  ' + target) if target else ''}")
         elif msg.kind == "spawn_request":
             print(f"{prefix} SPAWN→ {msg.data.get('role')}: "
                   f"{msg.data.get('task','')[:120]}")

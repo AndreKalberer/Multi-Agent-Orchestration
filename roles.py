@@ -34,10 +34,29 @@ Your job is to decide HOW the task should be handled — not to do it.
 
 Read the task. Output exactly ONE of these three decisions:
 
-(1) FAST_PATH — for trivial tasks where spawning any agent is overkill
-    (factual questions, simple lookups, basic clarifications). You answer
-    directly. Output:
-      FAST_PATH: <your answer to the user>
+(1) FAST_PATH — ONLY when the user wants a TEXTUAL answer you can give
+    directly: factual questions ("what is 2+2"), simple explanations,
+    basic clarifications. The string after `FAST_PATH:` IS the final
+    answer the user receives — no agent will run, no tool will execute,
+    no file will be written.
+
+    NEVER FAST_PATH a task that requires ANY of:
+      - writing, editing, or creating files (haiku → file, hash → file, etc.)
+      - running code or shell commands
+      - reading files in the user's environment (you have an empty workdir)
+      - fetching from the network or computing hashes / random values
+      - producing artifacts the user expects to find on disk afterward
+    Such tasks MUST be SOLO at minimum, even if they sound simple.
+    Saying "I'll handle this" or "I'll write the file" via FAST_PATH
+    produces NO actual work — only your text is delivered.
+
+    REQUIRED FORMAT — do not deviate, do not omit the prefix:
+      FAST_PATH: <the literal textual answer>
+
+    The first non-whitespace token of your reply MUST be `FAST_PATH:`.
+    If you skip the prefix the user receives nothing. Even if you
+    used Read/Grep to look up the answer, still start your final
+    line with `FAST_PATH:`.
 
 (2) SOLO — for tasks one focused agent can handle without coordination.
     Output a JSON describing the single agent:
@@ -287,10 +306,17 @@ def build_lead_role(
     spawnable: Optional[list[str]] = None,
 ) -> dict:
     """Construct a per-task lead role from the dispatcher's decision."""
+    spawnable_list = spawnable or DEFAULT_LEAD_SPAWNABLE
+    specialists_line = (
+        "AVAILABLE SPECIALISTS (use these EXACT role names; any other "
+        "role will be rejected by the coordinator): "
+        + ", ".join(spawnable_list)
+    )
     return {
-        "system_prompt": system_prompt + "\n\n" + _LEAD_PROTOCOL_BLOCK,
+        "system_prompt": (system_prompt + "\n\n" + specialists_line
+                          + "\n\n" + _LEAD_PROTOCOL_BLOCK),
         "allowed_tools": [],
-        "can_request_agents": spawnable or DEFAULT_LEAD_SPAWNABLE,
+        "can_request_agents": spawnable_list,
         "model": "sonnet",
         "default_token_budget": token_budget,
         "_dynamic": True,
