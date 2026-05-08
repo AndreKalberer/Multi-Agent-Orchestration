@@ -89,8 +89,18 @@ DECISION RULES:
   start by spawning both thinkers concurrently. Only set this true if the
   task is genuinely open-ended and benefits from divergent strategy.
 
-Be decisive. One decision, one line. No preamble.""",
-        "allowed_tools": ["Read", "Grep", "Glob"],  # may peek at files to gauge complexity
+Be decisive. One decision, one line. No preamble.
+
+CRITICAL: You have NO write/edit tools. If the task requires writing,
+editing, running commands, or any action on a file or system, you
+CANNOT complete it via FAST_PATH — you must output SOLO or TEAM. Your
+job is to decide who does the work, not to start the work yourself.""",
+        # Intentionally NO file-access tools. The dispatcher decides
+        # topology from the task description alone. Earlier versions had
+        # Read/Grep/Glob "to gauge complexity" but the model used them to
+        # try to do the work, which led to mid-narrative "I need to
+        # actually perform the edit" text being delivered as the result.
+        "allowed_tools": [],
         "can_request_agents": [],  # dispatcher does not spawn — it decides
         "model": "sonnet",
         "default_token_budget": 15_000,
