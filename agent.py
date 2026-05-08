@@ -128,6 +128,12 @@ class Agent:
             # Continue an existing claude code session — gives this turn
             # full memory of the prior conversation.
             cmd += ["--resume", self.resume_session_id]
+        # Disable user-level MCP servers entirely. --tools controls only
+        # the built-in tool set; without --strict-mcp-config the user's
+        # configured MCP servers (e.g. Google Drive) leak through and
+        # the agent may try to authenticate / use them. Combined with no
+        # --mcp-config flag, this means zero MCP tools.
+        cmd += ["--strict-mcp-config"]
         tools = cfg.get("allowed_tools", [])
         if tools:
             # --tools controls visibility; --allowedTools controls
@@ -142,6 +148,7 @@ class Agent:
         return cmd
 
     async def start(self) -> None:
+        """Launch the Claude Code subprocess for this agent and update the agent record to status running."""
         self.workdir.mkdir(parents=True, exist_ok=True)
         cmd = self._build_command()
         log_event("agent_started", task_id=self.task_id, agent_id=self.agent_id,
