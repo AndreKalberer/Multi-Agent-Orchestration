@@ -97,10 +97,18 @@ class Agent:
     parent_agent_id: Optional[str] = None
     heartbeat_timeout: float = 300.0   # 5 minutes
     dynamic_roles: Optional[dict] = None   # per-task lead/solo configs
+    # If set, the subprocess is launched with `claude --resume <id>` so
+    # this agent inherits the conversation history of the named session.
+    # Used for the lead synthesis pass and any other "continue this
+    # agent's thread" workflow. Without this each -p run is amnesiac.
+    resume_session_id: Optional[str] = None
 
     _proc: Optional[asyncio.subprocess.Process] = None
     _tokens_used: int = 0
     _output_buffer: list[str] = field(default_factory=list)
+    # Session id observed from claude code's system.init event. Captured
+    # so a follow-up run can `--resume` this conversation.
+    session_id: Optional[str] = None
 
     @property
     def role_config(self) -> dict:
@@ -116,6 +124,10 @@ class Agent:
             "--append-system-prompt", cfg["system_prompt"],
             "--model", cfg.get("model", "sonnet"),
         ]
+        if self.resume_session_id:
+            # Continue an existing claude code session — gives this turn
+            # full memory of the prior conversation.
+            cmd += ["--resume", self.resume_session_id]
         tools = cfg.get("allowed_tools", [])
         if tools:
             # --tools controls visibility; --allowedTools controls
@@ -267,10 +279,14 @@ class Agent:
                                        f"tokens={self._tokens_used}]")
 
         elif et == "system":
-            # init/config events — ignore
-            pass
+            # Capture the session_id so a follow-up turn can --resume it.
+            if evt.get("subtype") == "init":
+                sid = evt.get("session_id")
+                if sid:
+                    self.session_id = sid
 
     async def kill(self) -> None:
+        """Terminate the agent subprocess gracefully (SIGTERM with a 5s wait, then force kill on timeout) and update the agent record to status killed."""
         if self._proc and self._proc.returncode is None:
             try:
                 self._proc.terminate()

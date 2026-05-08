@@ -368,6 +368,15 @@ _SOLO_PROTOCOL_BLOCK = """\
 --- ORCHESTRATOR PROTOCOL ---
 You are the only agent on this task. Do the work end-to-end.
 
+EFFICIENCY GUIDANCE (every redundant tool call is wasted tokens):
+- Read each file at most ONCE unless it's been edited since.
+- Prefer Edit over Write for modifying existing files — Write rewrites
+  the whole file; Edit changes only what needs to change.
+- After Edit/Write, run a quick verification (grep for the change you
+  made, or run the relevant test) and move on. Don't re-read the whole
+  file to "double-check".
+- For small changes you don't need a plan; just do it.
+
 When done:
   TASK_COMPLETE: <final answer or summary of what you did>
 

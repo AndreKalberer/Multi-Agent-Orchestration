@@ -269,6 +269,7 @@ class Coordinator:
         prompt: str,
         depth: int,
         parent_agent_id: Optional[str],
+        resume_session_id: Optional[str] = None,
     ) -> Optional[str]:
         assert self._task_id
         task = get_task(self._task_id)
@@ -338,6 +339,7 @@ class Coordinator:
             workdir=workdir,
             parent_agent_id=parent_agent_id,
             dynamic_roles=self._dynamic_roles,
+            resume_session_id=resume_session_id,
         )
         await agent.start()
         self._active_agents[agent_id] = agent
@@ -535,10 +537,15 @@ class Coordinator:
         )
         log_event("lead_synthesis_started", task_id=self._task_id,
                   agent_id=original.agent_id,
-                  payload={"children": [c[-6:] for c, _ in spawn_results]})
+                  payload={"children": [c[-6:] for c, _ in spawn_results],
+                           "resume_session": original.session_id})
+        # If we captured the original lead's claude session, --resume it
+        # so the synth turn has full conversation memory rather than
+        # being told everything via prompt re-statement.
         synth_id = await self._spawn_agent(
             role=synth_role_name, prompt=synth_prompt,
             depth=original.depth, parent_agent_id=original.parent_agent_id,
+            resume_session_id=original.session_id,
         )
         if not synth_id:
             return ""
