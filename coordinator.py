@@ -184,6 +184,12 @@ class Coordinator:
                 decision = ("team", msg.data)
                 decided = True
                 break
+            elif msg.kind == "tool_use":
+                # Same logging as _drive_agent — dispatchers run in their
+                # own loop and previously dropped these on the floor.
+                log_event("tool_use", task_id=self._task_id, agent_id=agent_id,
+                          payload={"name": msg.data.get("name"),
+                                   "input": msg.data.get("input", {})})
             elif msg.kind == "error":
                 log_event("dispatcher_error", task_id=self._task_id,
                           agent_id=agent_id,
