@@ -14,6 +14,7 @@ Optional env vars:
 import asyncio
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from coordinator import Coordinator, CoordinatorConfig
@@ -34,7 +35,7 @@ def main() -> int:
         agent_slot_budget=int(os.environ.get("AGENT_SLOTS", 10)),
         max_depth=int(os.environ.get("MAX_DEPTH", 3)),
         workspace_root=Path(os.environ.get(
-            "WORKSPACE_ROOT", "/tmp/orchestrator-workspaces")),
+            "WORKSPACE_ROOT", Path(tempfile.gettempdir()) / "orchestrator-workspaces")),
         project_dir=project_dir,
     )
 
