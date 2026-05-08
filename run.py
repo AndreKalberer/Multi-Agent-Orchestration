@@ -21,6 +21,7 @@ from coordinator import Coordinator, CoordinatorConfig
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) < 2:
         print("usage: python run.py \"<task description>\"")
         return 1
