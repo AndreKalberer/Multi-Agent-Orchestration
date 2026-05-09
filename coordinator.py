@@ -476,10 +476,14 @@ class Coordinator:
                     *(_spawn_and_drive(r) for r in requests),
                     return_exceptions=True,
                 )
-                # Filter out exceptions — they leave just (id, output) tuples
                 for item in batch:
                     if isinstance(item, tuple) and len(item) == 2:
                         spawn_results.append(item)
+                    elif isinstance(item, BaseException):
+                        log_event("spawn_batch_error", task_id=self._task_id,
+                                  agent_id=agent_id,
+                                  payload={"error": type(item).__name__,
+                                           "detail": str(item)[:500]})
                 log_event("batch_completed", task_id=self._task_id,
                           agent_id=agent_id,
                           payload={"count": len(batch)})
