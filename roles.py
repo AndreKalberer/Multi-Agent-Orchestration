@@ -392,18 +392,25 @@ EFFICIENCY GUIDANCE (every redundant tool call is wasted tokens):
 
 VERIFICATION (required before TASK_COMPLETE for any task that wrote
 or edited code):
-- Run ONE concrete check that proves your change works. Pick the
-  cheapest one that's meaningful:
-    * If you wrote a Python file with tests, run them with `py <file>`
-      and confirm the pass count.
-    * If you edited a file, grep for the new string to confirm it's
-      there, OR run `py -c "import ast; ast.parse(open('<file>').read())"`
-      to confirm syntax.
-    * If you wrote code that imports something, run a quick import
-      check: `py -c "import <module>"`.
-- In your TASK_COMPLETE summary, report what verification you ran
-  and what it returned. Do NOT claim "the change works" without
-  evidence — say exactly what command you ran and what it showed.
+- Pick a verification that actually measures what the task is about,
+  not just "the file still parses". Match the verification to the
+  claim you'll make:
+    * If the task was "add a function that does X" — run the function
+      with a real input and check the output, OR run a test for it.
+    * If the task was "fix a runtime warning / error" — actually run
+      the program that produced it and confirm the warning/error is
+      gone (NOT a syntax check; that doesn't measure runtime behavior).
+    * If the task was "add a test file" — run the tests and report
+      pass/fail counts.
+    * If the task was a refactor — at minimum, syntax check AND import
+      check AND any nearby tests.
+- `ast.parse` (syntax check) ONLY proves the file parses. It does
+  NOT prove the change is correct, the bug is fixed, or anything
+  works at runtime. Never claim "the fix works" based on syntax check
+  alone.
+- Report the exact command you ran and its actual output verbatim
+  in your TASK_COMPLETE summary. If you didn't run a meaningful
+  verification, say so explicitly — don't pretend.
 
 When done:
   TASK_COMPLETE: <final answer or summary, including the verification
