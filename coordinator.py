@@ -133,6 +133,19 @@ class Coordinator:
                 result = await self._run_team(description, decision_data)
             else:
                 result = f"unknown dispatch decision: {decision_kind}"
+
+            # On project_dir tasks (self-improvement), spawn an
+            # independent verifier whose only job is to actually run a
+            # runtime check. Workers tend to pick the cheapest verification
+            # that trivially passes (ast.parse) — the verifier is required
+            # to do better. The verifier's verdict is appended to the
+            # final result so the user sees PASS / FAIL alongside the
+            # worker's claim.
+            if (self.config.project_dir is not None
+                    and decision_kind in ("solo", "team")
+                    and not self._hard_stop_reason):
+                verdict = await self._run_verifier(description, result)
+                result = result + "\n\n" + verdict
         finally:
             monitor_task.cancel()
             try:
@@ -573,6 +586,68 @@ class Coordinator:
                   agent_id=original.agent_id,
                   payload={"result_preview": (result or "")[:500]})
         return result
+
+    # ============================================================
+    # Verifier — runs once after the worker(s) on project_dir tasks.
+    # Read-only; spawns a separate `verifier` agent that must run a
+    # real runtime check (not ast.parse) and emit VERIFY_PASS or
+    # VERIFY_FAIL. The verdict is folded into the final result.
+    # ============================================================
+    async def _run_verifier(self, original_task: str,
+                            worker_result: str) -> str:
+        prompt = (
+            "A worker agent just attempted this task. You are the VERIFIER. "
+            "Run a real runtime check and report PASS or FAIL.\n\n"
+            "=== ORIGINAL TASK ===\n"
+            f"{original_task}\n\n"
+            "=== WORKER'S TASK_COMPLETE SUMMARY ===\n"
+            f"{worker_result[:3000]}\n\n"
+            "Now verify per the protocol. Use Bash to actually run a "
+            "meaningful check. Output exactly ONE of VERIFY_PASS: {...} "
+            "or VERIFY_FAIL: {...} as specified."
+        )
+        log_event("verifier_started", task_id=self._task_id,
+                  payload={"task_preview": original_task[:200]})
+        verifier_id = await self._spawn_agent(
+            role="verifier", prompt=prompt, depth=0,
+            parent_agent_id=None,
+        )
+        if not verifier_id:
+            return "[Verifier could not be spawned (budget?). No independent verification.]"
+        agent = self._active_agents[verifier_id]
+        verdict_line = ""
+        async for msg in agent.stream():
+            self._render_message(agent, msg)
+            if msg.kind == "verify_pass":
+                verdict_line = (f"[Verifier: PASS] {msg.data.get('summary','')}\n"
+                                f"  command: {msg.data.get('command','')}\n"
+                                f"  output: {msg.data.get('output','')[:400]}")
+                log_event("verifier_pass", task_id=self._task_id,
+                          agent_id=verifier_id, payload=msg.data)
+                break
+            elif msg.kind == "verify_fail":
+                verdict_line = (f"[Verifier: FAIL] {msg.data.get('summary','')}\n"
+                                f"  discrepancy: {msg.data.get('discrepancy','')}\n"
+                                f"  command: {msg.data.get('command','')}\n"
+                                f"  output: {msg.data.get('output','')[:400]}")
+                log_event("verifier_fail", task_id=self._task_id,
+                          agent_id=verifier_id, payload=msg.data)
+                break
+            elif msg.kind == "tool_use":
+                log_event("tool_use", task_id=self._task_id,
+                          agent_id=verifier_id,
+                          payload={"name": msg.data.get("name"),
+                                   "input": msg.data.get("input", {})})
+        update_agent(verifier_id, tokens_used=agent.tokens_used)
+        task = get_task(self._task_id)
+        update_task(self._task_id,
+                    tokens_used=task["tokens_used"] + agent.tokens_used)
+        if not verdict_line:
+            verdict_line = ("[Verifier: NO VERDICT] verifier exited without "
+                            "emitting VERIFY_PASS or VERIFY_FAIL")
+            log_event("verifier_no_verdict", task_id=self._task_id,
+                      agent_id=verifier_id, payload={})
+        return verdict_line
 
     # ============================================================
     # Monitor loop — runs in parallel with execution

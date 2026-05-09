@@ -275,6 +275,11 @@ class Agent:
                                            m.group(1).strip())
                     elif (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
                         yield AgentMessage("complexity", text, data)
+                    # Verifier decisions
+                    elif (data := _extract_json_after(text, "VERIFY_PASS:", "{")) is not None:
+                        yield AgentMessage("verify_pass", text, data)
+                    elif (data := _extract_json_after(text, "VERIFY_FAIL:", "{")) is not None:
+                        yield AgentMessage("verify_fail", text, data)
                     elif m := COMPLETE_RE.search(text):
                         yield AgentMessage("complete", m.group(1).strip())
                     else:
