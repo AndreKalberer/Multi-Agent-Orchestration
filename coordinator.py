@@ -123,6 +123,29 @@ class Coordinator:
                                "result": result[:1000]})
             return result
 
+        # Refuse TEAM in project_dir (self-improvement) runs.
+        # Multiple parallel specialists writing to the same shared project
+        # directory is a race condition with no file locking. Until we add
+        # per-deliverable coordination, restrict project_dir runs to
+        # FAST_PATH or SOLO.
+        if (decision_kind == "team"
+                and self.config.project_dir is not None):
+            msg = (
+                "[Refused] The dispatcher routed this task to TEAM mode, "
+                "but TEAM is disabled for self-improvement runs (when "
+                "PROJECT_DIR is set). Multiple parallel specialists "
+                "writing to the same project directory would race on "
+                "shared files; no file locking is built in. Break this "
+                "task into smaller, independent SOLO-sized units and "
+                "submit each separately."
+            )
+            log_event("team_refused_in_project_dir", task_id=self._task_id,
+                      payload={"project_dir": str(self.config.project_dir)})
+            update_task(self._task_id, status="done", result=msg)
+            log_event("task_done", task_id=self._task_id,
+                      payload={"path": "team_refused", "result": msg[:1000]})
+            return msg
+
         # SOLO and TEAM both need the monitor running alongside execution.
         update_task(self._task_id, status="running")
         monitor_task = asyncio.create_task(self._monitor_loop())
