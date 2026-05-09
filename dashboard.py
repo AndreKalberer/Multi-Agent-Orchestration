@@ -131,18 +131,43 @@ _LAUNCH_RATE_MAX = 5  # max launches per window
 # self-direction tasks via launch_run and waits for each to complete before
 # starting the next. State is in-memory; one loop at a time.
 # ============================================================================
-SELF_IMPROVE_PROMPT = (
-    "You are a self-improvement agent for the codebase you are running on. "
-    "Read CONTEXT.md to understand the project's open issues. Pick ONE "
-    "remaining small bounded issue you can fix in 1-3 files. Constraints: "
-    "(a) do NOT pick anything requiring architectural rework, multi-turn "
-    "redesigns, or new dependencies; (b) if no suitable small issue is found, "
-    "stop and report that — do NOT pick a task that's too big or invent your "
-    "own; (c) implement the fix; (d) verify with a concrete runtime check "
-    "(test, grep, import) and report the command and its actual output; "
-    "(e) hard ceiling: 25 tool calls. In your TASK_COMPLETE: report the issue "
-    "you picked, what you changed, and the verification command + output."
+SCOUT_PROMPT = (
+    "Run as the SCOUT role: scan the codebase and propose 5-15 concrete "
+    "improvements (bugs, tests, docs, refactors, features, performance, "
+    "observability — anything). Write them to logs/ideas.md as a markdown "
+    "checklist with `- [ ]` lines, one self-contained task per line. "
+    "Don't restrict yourself to small issues; mix sizes. When done, emit "
+    "TASK_COMPLETE."
 )
+
+
+def _read_ideas_queue(project_dir: str) -> list[str]:
+    """Return list of unchecked ideas (without the `- [ ]` prefix)."""
+    p = Path(project_dir) / "logs" / "ideas.md"
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("- [ ] "):
+            out.append(s[len("- [ ] "):].strip())
+    return out
+
+
+def _mark_idea_attempted(project_dir: str, task_text: str,
+                         outcome: str) -> None:
+    """Mark the first matching `- [ ]` line as attempted with outcome
+    suffix. outcome is e.g. 'done', 'failed', 'reverted'."""
+    p = Path(project_dir) / "logs" / "ideas.md"
+    if not p.exists():
+        return
+    lines = p.read_text(encoding="utf-8").splitlines()
+    target = "- [ ] " + task_text.strip()
+    for i, line in enumerate(lines):
+        if line.strip() == target:
+            lines[i] = f"- [x] [{outcome}] {task_text.strip()}"
+            break
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 _AUTONOMY_STATE: dict = {
     "running": False,
@@ -164,9 +189,43 @@ def _set_autonomy(**fields):
         _AUTONOMY_STATE.update(fields)
 
 
+def _wait_for_task_completion(most_recent_before: str | None,
+                              max_wait_sec: int = 720) -> tuple[str | None, str | None]:
+    """Wait for a NEW task (different id from most_recent_before) to appear
+    and reach a terminal state. Returns (task_id, final_status) or
+    (None, None) on stop / timeout."""
+    new_tid = None
+    appear_until = time.time() + 30
+    while time.time() < appear_until:
+        if _AUTONOMY_STOP.wait(timeout=2):
+            return (None, None)
+        tasks = list_tasks()
+        if tasks and tasks[0]["id"] != most_recent_before:
+            new_tid = tasks[0]["id"]
+            break
+    if not new_tid:
+        return (None, None)
+    terminal = ("done", "killed", "failed")
+    end = time.time() + max_wait_sec
+    while time.time() < end:
+        if _AUTONOMY_STOP.wait(timeout=8):
+            return (new_tid, None)
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (new_tid,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row and row[0] in terminal:
+            return (new_tid, row[0])
+    return (new_tid, "timeout")
+
+
 def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                    auto_commit: bool) -> None:
-    """Background thread: repeatedly self-direct + complete tasks."""
+    """Background thread: pull next task from the ideas queue, run it,
+    mark attempted. Refill via the SCOUT when the queue is empty."""
     _set_autonomy(running=True, started_at=time.time(), completed=0,
                   max_iterations=max_iter, interval_seconds=interval_sec,
                   project_dir=project_dir, last_error=None,
@@ -179,64 +238,60 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                 if _AUTONOMY_STATE["completed"] >= max_iter:
                     break
 
-            # Snapshot most-recent task before launch so we can identify the
-            # new one when it appears in the DB.
+            # Refill the queue if empty
+            ideas = _read_ideas_queue(project_dir)
+            if not ideas:
+                _set_autonomy(last_status="scouting")
+                existing = list_tasks()
+                mrb = existing[0]["id"] if existing else None
+                # Scout doesn't auto_commit (it writes to gitignored
+                # logs/ideas.md and we don't want commit churn anyway).
+                res = launch_run(SCOUT_PROMPT, project_dir=project_dir,
+                                 force=False, auto_commit=False)
+                if not res.get("ok"):
+                    _set_autonomy(last_error=res.get("error", "scout launch failed"),
+                                  last_status="scout_failed")
+                    if _AUTONOMY_STOP.wait(timeout=30):
+                        break
+                    continue
+                tid, status = _wait_for_task_completion(mrb)
+                _set_autonomy(last_task_id=tid, last_status=f"scout:{status}")
+                ideas = _read_ideas_queue(project_dir)
+                if not ideas:
+                    _set_autonomy(last_error="scout produced no ideas; stopping",
+                                  last_status="empty_queue")
+                    break  # nothing to do
+
+            # Pop the next idea
+            task_text = ideas[0]
+            _set_autonomy(last_status="launching")
+
             existing = list_tasks()
             most_recent_before = existing[0]["id"] if existing else None
-
-            res = launch_run(SELF_IMPROVE_PROMPT, project_dir=project_dir,
+            res = launch_run(task_text, project_dir=project_dir,
                              force=False, auto_commit=auto_commit)
             if not res.get("ok"):
                 _set_autonomy(last_error=res.get("error", "launch failed"),
                               last_status="launch_failed")
-                # Wait a bit and try again unless stopped
                 if _AUTONOMY_STOP.wait(timeout=30):
                     break
                 continue
 
-            _set_autonomy(last_status="launched", last_error=None)
-
-            # Wait up to 30s for the new task to appear in the DB
-            new_tid = None
-            wait_until = time.time() + 30
-            while time.time() < wait_until:
-                if _AUTONOMY_STOP.wait(timeout=2):
-                    return
-                tasks = list_tasks()
-                if tasks and tasks[0]["id"] != most_recent_before:
-                    new_tid = tasks[0]["id"]
-                    break
-            if not new_tid:
+            new_tid, final_status = _wait_for_task_completion(most_recent_before)
+            if new_tid is None:
                 _set_autonomy(last_error="task never appeared in DB",
                               last_status="orphan?")
                 continue
 
-            _set_autonomy(last_task_id=new_tid, last_status="running")
+            _set_autonomy(last_task_id=new_tid)
 
-            # Wait for terminal state. 12-min cap per task — sized for a
-            # SOLO + verifier + regression test + auto-commit cycle.
-            terminal = ("done", "killed", "failed")
-            task_done_at = time.time() + 720
-            final_status = None
-            while time.time() < task_done_at:
-                if _AUTONOMY_STOP.wait(timeout=8):
-                    return
-                conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                try:
-                    row = conn.execute(
-                        "SELECT status FROM tasks WHERE id = ?", (new_tid,)
-                    ).fetchone()
-                finally:
-                    conn.close()
-                if row and row[0] in terminal:
-                    final_status = row[0]
-                    break
+            # Mark the idea attempted with the outcome label
+            _mark_idea_attempted(project_dir, task_text, final_status or "timeout")
 
             with _AUTONOMY_LOCK:
                 _AUTONOMY_STATE["completed"] += 1
                 _AUTONOMY_STATE["last_status"] = final_status or "timeout"
 
-            # Wait the configured interval before the next iteration
             if _AUTONOMY_STOP.wait(timeout=interval_sec):
                 break
     finally:
