@@ -5,9 +5,16 @@ Key fields:
 - system_prompt: the persona/instructions injected into Claude Code
 - allowed_tools: list of built-in tool names this agent may use; passed
                  to claude code via --tools (NOT --allowedTools, which
-                 controls permission auto-approval, not visibility)
+                 controls permission auto-approval, not visibility).
+                 For codex engine, this is mapped to a sandbox mode:
+                 empty list → read-only; any tools → workspace-write.
 - can_request_agents: which roles this agent may spawn (empty = leaf)
-- model: sonnet | haiku | opus
+- engine: "claude" (default) or "codex". Selects which CLI subprocess
+          drives the agent. Codex agents always use shell commands
+          for tool use (no first-class Read/Edit/Write).
+- model: claude alias (sonnet/haiku/opus) or specific model name
+         (e.g. "claude-sonnet-4-6", "gpt-5", etc.). For codex, claude
+         aliases are skipped — pass an OpenAI/codex model name or omit.
 - default_token_budget: token allocation when this role runs
 
 The big design shift: there is no hardcoded "CEO" anymore. The dispatcher
@@ -276,6 +283,24 @@ Clear, direct, no fluff.""",
         "can_request_agents": [],
         "model": "sonnet",
         "default_token_budget": 40_000,
+    },
+
+    # =========================================================================
+    # CODEX_SMOKE — minimal codex-engine role for end-to-end testing the
+    # codex integration. Tools empty → codex runs with --sandbox read-only.
+    # Use via a direct task that asks the agent to "say hello and emit
+    # TASK_COMPLETE". Verifies the codex command builds and the JSONL
+    # event parsing produces a usable text + complete cycle.
+    # =========================================================================
+    "codex_smoke": {
+        "system_prompt": """You are a smoke-test agent running on the codex engine.
+Do exactly what the user task says, then end with:
+  TASK_COMPLETE: <one-line summary of what you did>
+Keep it short.""",
+        "allowed_tools": [],   # → codex runs with --sandbox read-only
+        "can_request_agents": [],
+        "engine": "codex",
+        "default_token_budget": 20_000,
     },
 
     # =========================================================================
