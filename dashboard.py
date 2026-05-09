@@ -28,6 +28,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -122,6 +124,123 @@ def _git_safety_check(pd: Path) -> dict:
 _LAUNCH_TIMES: list[float] = []
 _LAUNCH_RATE_WINDOW_SEC = 60.0
 _LAUNCH_RATE_MAX = 5  # max launches per window
+
+
+# ============================================================================
+# Autonomy driver loop. A single background thread that repeatedly fires
+# self-direction tasks via launch_run and waits for each to complete before
+# starting the next. State is in-memory; one loop at a time.
+# ============================================================================
+SELF_IMPROVE_PROMPT = (
+    "You are a self-improvement agent for the codebase you are running on. "
+    "Read CONTEXT.md to understand the project's open issues. Pick ONE "
+    "remaining small bounded issue you can fix in 1-3 files. Constraints: "
+    "(a) do NOT pick anything requiring architectural rework, multi-turn "
+    "redesigns, or new dependencies; (b) if no suitable small issue is found, "
+    "stop and report that — do NOT pick a task that's too big or invent your "
+    "own; (c) implement the fix; (d) verify with a concrete runtime check "
+    "(test, grep, import) and report the command and its actual output; "
+    "(e) hard ceiling: 25 tool calls. In your TASK_COMPLETE: report the issue "
+    "you picked, what you changed, and the verification command + output."
+)
+
+_AUTONOMY_STATE: dict = {
+    "running": False,
+    "started_at": None,
+    "completed": 0,
+    "max_iterations": 0,
+    "interval_seconds": 0,
+    "last_task_id": None,
+    "last_status": None,
+    "last_error": None,
+    "project_dir": None,
+}
+_AUTONOMY_LOCK = threading.Lock()
+_AUTONOMY_STOP = threading.Event()
+
+
+def _set_autonomy(**fields):
+    with _AUTONOMY_LOCK:
+        _AUTONOMY_STATE.update(fields)
+
+
+def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
+                   auto_commit: bool) -> None:
+    """Background thread: repeatedly self-direct + complete tasks."""
+    _set_autonomy(running=True, started_at=time.time(), completed=0,
+                  max_iterations=max_iter, interval_seconds=interval_sec,
+                  project_dir=project_dir, last_error=None,
+                  last_task_id=None, last_status=None)
+    _AUTONOMY_STOP.clear()
+
+    try:
+        while not _AUTONOMY_STOP.is_set():
+            with _AUTONOMY_LOCK:
+                if _AUTONOMY_STATE["completed"] >= max_iter:
+                    break
+
+            # Snapshot most-recent task before launch so we can identify the
+            # new one when it appears in the DB.
+            existing = list_tasks()
+            most_recent_before = existing[0]["id"] if existing else None
+
+            res = launch_run(SELF_IMPROVE_PROMPT, project_dir=project_dir,
+                             force=False, auto_commit=auto_commit)
+            if not res.get("ok"):
+                _set_autonomy(last_error=res.get("error", "launch failed"),
+                              last_status="launch_failed")
+                # Wait a bit and try again unless stopped
+                if _AUTONOMY_STOP.wait(timeout=30):
+                    break
+                continue
+
+            _set_autonomy(last_status="launched", last_error=None)
+
+            # Wait up to 30s for the new task to appear in the DB
+            new_tid = None
+            wait_until = time.time() + 30
+            while time.time() < wait_until:
+                if _AUTONOMY_STOP.wait(timeout=2):
+                    return
+                tasks = list_tasks()
+                if tasks and tasks[0]["id"] != most_recent_before:
+                    new_tid = tasks[0]["id"]
+                    break
+            if not new_tid:
+                _set_autonomy(last_error="task never appeared in DB",
+                              last_status="orphan?")
+                continue
+
+            _set_autonomy(last_task_id=new_tid, last_status="running")
+
+            # Wait for terminal state. 12-min cap per task — sized for a
+            # SOLO + verifier + regression test + auto-commit cycle.
+            terminal = ("done", "killed", "failed")
+            task_done_at = time.time() + 720
+            final_status = None
+            while time.time() < task_done_at:
+                if _AUTONOMY_STOP.wait(timeout=8):
+                    return
+                conn = sqlite3.connect(DB_PATH, timeout=5.0)
+                try:
+                    row = conn.execute(
+                        "SELECT status FROM tasks WHERE id = ?", (new_tid,)
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row and row[0] in terminal:
+                    final_status = row[0]
+                    break
+
+            with _AUTONOMY_LOCK:
+                _AUTONOMY_STATE["completed"] += 1
+                _AUTONOMY_STATE["last_status"] = final_status or "timeout"
+
+            # Wait the configured interval before the next iteration
+            if _AUTONOMY_STOP.wait(timeout=interval_sec):
+                break
+    finally:
+        _set_autonomy(running=False)
 
 
 def launch_run(description: str, project_dir: str = "",
@@ -343,6 +462,58 @@ INDEX_HTML = r"""<!doctype html>
   .launcher .status { color: var(--fg-dim); font-size: 11px; margin-left: auto; }
   .launcher .status.ok { color: var(--ok); }
   .launcher .status.err { color: var(--err); }
+
+  /* autonomy panel */
+  .autonomy {
+    padding: 12px 14px; border-bottom: 1px solid var(--bord);
+    background: var(--bg-2);
+  }
+  .autonomy .label {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--fg-dim); margin-bottom: 6px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .autonomy .label .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--fg-dim);
+  }
+  .autonomy.on .label .dot {
+    background: var(--ok);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .5; }
+  }
+  .autonomy .controls {
+    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+  }
+  .autonomy .controls input[type="number"] {
+    width: 52px;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--bord); border-radius: var(--radius);
+    padding: 4px 6px; font: 12px var(--mono);
+  }
+  .autonomy .controls input:focus { outline: none; border-color: var(--accent); }
+  .autonomy .controls .lbl { color: var(--fg-dim); font-size: 11px; }
+  .autonomy .controls button {
+    background: var(--bg-3); color: var(--fg); border: 1px solid var(--bord);
+    padding: 4px 10px; border-radius: var(--radius);
+    font: 12px var(--ui-font); cursor: pointer;
+  }
+  .autonomy .controls button:hover { background: var(--bg-hi); }
+  .autonomy .controls button.go { background: var(--ok); color: var(--bg); border-color: var(--ok); font-weight: 600; }
+  .autonomy .controls button.go:hover { filter: brightness(1.08); }
+  .autonomy .controls button.go:disabled { opacity: .35; cursor: not-allowed; }
+  .autonomy .controls button.stop { color: var(--err); border-color: var(--err); }
+  .autonomy .controls button.stop:hover { background: var(--err); color: var(--bg); }
+  .autonomy .controls button.stop:disabled { opacity: .35; cursor: not-allowed; }
+  .autonomy .stat-line {
+    margin-top: 6px;
+    color: var(--fg-mid); font-size: 11px; font-family: var(--mono);
+  }
+  .autonomy .stat-line .err { color: var(--err); }
 
   .task-list-header {
     padding: 12px 14px 6px;
@@ -567,6 +738,18 @@ INDEX_HTML = r"""<!doctype html>
         <span class="hint">⌘/ctrl + enter</span>
         <span class="status" id="run-status"></span>
       </div>
+    </div>
+    <div class="autonomy" id="autonomy">
+      <div class="label"><span class="dot"></span>Autonomy <span id="auto-state-text" style="color: var(--fg-dim); margin-left: auto;"></span></div>
+      <div class="controls">
+        <input type="number" id="auto-iter" value="5" min="1" max="50" title="max iterations">
+        <span class="lbl">iters</span>
+        <input type="number" id="auto-interval" value="30" min="10" max="600" title="seconds between tasks">
+        <span class="lbl">s gap</span>
+        <button id="auto-start" class="go" type="button">Start loop</button>
+        <button id="auto-stop" class="stop" type="button" disabled>Stop</button>
+      </div>
+      <div class="stat-line" id="auto-stat"></div>
     </div>
     <div class="task-list-header">Tasks</div>
     <div class="task-list-scroll" id="task-list"></div>
@@ -1032,8 +1215,74 @@ document.getElementById('use-repo-btn').addEventListener('click', async () => {
   } catch {}
 });
 
+// Autonomy controls
+async function refreshAutonomy() {
+  let s;
+  try { s = await fetchJSON('/api/autonomy/status'); } catch { return; }
+  const root = document.getElementById('autonomy');
+  const stateText = document.getElementById('auto-state-text');
+  const stat = document.getElementById('auto-stat');
+  const startBtn = document.getElementById('auto-start');
+  const stopBtn = document.getElementById('auto-stop');
+  if (s.running) {
+    root.classList.add('on');
+    stateText.textContent = 'running';
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+  } else {
+    root.classList.remove('on');
+    stateText.textContent = s.completed > 0 ? `idle (last run: ${s.completed} done)` : 'idle';
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+  let line = '';
+  if (s.completed != null && s.max_iterations) {
+    line += `${s.completed} / ${s.max_iterations} iterations`;
+  }
+  if (s.last_status) line += ` · last: ${s.last_status}`;
+  if (s.last_task_id) line += ` · ${s.last_task_id.slice(-8)}`;
+  if (s.last_error) {
+    line += ` <span class="err">· ${escapeHtml(s.last_error).slice(0, 80)}</span>`;
+  }
+  stat.innerHTML = line;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+
+document.getElementById('auto-start').addEventListener('click', async () => {
+  const project_dir = document.getElementById('project-dir').value.trim();
+  if (!project_dir) {
+    alert('Set a project_dir above before starting autonomy.');
+    return;
+  }
+  const max_iterations = parseInt(document.getElementById('auto-iter').value, 10) || 5;
+  const interval_seconds = parseInt(document.getElementById('auto-interval').value, 10) || 30;
+  const auto_commit = !!document.getElementById('autocommit-cb').checked;
+  try {
+    const r = await fetch('/api/autonomy/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({project_dir, max_iterations, interval_seconds, auto_commit}),
+    });
+    const j = await r.json();
+    if (!j.ok) alert('Could not start: ' + (j.error || 'unknown'));
+  } catch (e) { alert('network error'); }
+  await refreshAutonomy();
+});
+
+document.getElementById('auto-stop').addEventListener('click', async () => {
+  try {
+    await fetch('/api/autonomy/stop', {method: 'POST'});
+  } catch {}
+  await refreshAutonomy();
+});
+
 async function tick() {
   await refreshTaskList();
+  await refreshAutonomy();
   // If we just launched a task, auto-select it once it appears in the list.
   if (state.autoSelectAfter) {
     const newTask = state.knownTasks.find(t => !state.autoSelectAfter.has(t.id));
@@ -1095,6 +1344,11 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/autonomy/status":
+            with _AUTONOMY_LOCK:
+                self._send_json(dict(_AUTONOMY_STATE))
+            return
+
         if path == "/api/tasks":
             self._send_json(list_tasks())
             return
@@ -1114,10 +1368,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         url = urlparse(self.path)
-        if url.path != "/api/run":
-            self._send_404()
-            return
-
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         try:
@@ -1125,6 +1375,50 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send(400, b'{"error":"invalid json"}',
                        "application/json; charset=utf-8")
+            return
+
+        if url.path == "/api/autonomy/start":
+            with _AUTONOMY_LOCK:
+                if _AUTONOMY_STATE["running"]:
+                    self._send_json({"ok": False,
+                                     "error": "autonomy loop already running"})
+                    return
+            project_dir = (body.get("project_dir") or "").strip()
+            if not project_dir:
+                self._send_json({"ok": False,
+                                 "error": "project_dir required for autonomy"})
+                return
+            if not Path(project_dir).expanduser().resolve().is_dir():
+                self._send_json({"ok": False,
+                                 "error": f"project_dir does not exist: {project_dir}"})
+                return
+            try:
+                max_iter = max(1, min(50, int(body.get("max_iterations", 5))))
+                interval_sec = max(10, min(600, int(body.get("interval_seconds", 30))))
+            except (TypeError, ValueError):
+                self._send_json({"ok": False,
+                                 "error": "max_iterations and interval_seconds must be integers"})
+                return
+            auto_commit = bool(body.get("auto_commit", True))
+            t = threading.Thread(
+                target=_autonomy_loop,
+                args=(project_dir, max_iter, interval_sec, auto_commit),
+                daemon=True,
+                name="autonomy-loop",
+            )
+            t.start()
+            self._send_json({"ok": True, "max_iterations": max_iter,
+                             "interval_seconds": interval_sec,
+                             "auto_commit": auto_commit})
+            return
+
+        if url.path == "/api/autonomy/stop":
+            _AUTONOMY_STOP.set()
+            self._send_json({"ok": True})
+            return
+
+        if url.path != "/api/run":
+            self._send_404()
             return
 
         description = (body.get("description") or "").strip()
