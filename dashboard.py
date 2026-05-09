@@ -132,12 +132,24 @@ _LAUNCH_RATE_MAX = 5  # max launches per window
 # starting the next. State is in-memory; one loop at a time.
 # ============================================================================
 SCOUT_PROMPT = (
-    "Run as the SCOUT role: scan the codebase and propose 5-15 concrete "
-    "improvements (bugs, tests, docs, refactors, features, performance, "
-    "observability — anything). Write them to logs/ideas.md as a markdown "
-    "checklist with `- [ ]` lines, one self-contained task per line. "
-    "Don't restrict yourself to small issues; mix sizes. When done, emit "
-    "TASK_COMPLETE."
+    "Use the Write tool to create the file logs/ideas.md (relative to the "
+    "current working directory) containing a markdown checklist of 5 to 15 "
+    "self-contained improvement task descriptions for this codebase. "
+    "Format: one task per line, each line starting with exactly `- [ ] `. "
+    "Each line must be a complete, standalone task (the agent who picks it "
+    "up later won't see the rest of the file). Include the file path, what "
+    "to change, and how to verify, all in one line. "
+    "\n\n"
+    "Cover ANY kind of improvement — mix sizes and types: bug fixes, "
+    "missing tests, missing docstrings, refactors, new features, "
+    "performance, observability, documentation, architecture. Don't "
+    "restrict yourself to small issues. "
+    "\n\n"
+    "Method: first Read CONTEXT.md to understand the project state and "
+    "what's already been tried. Then use Glob/Grep on the *.py files to "
+    "find concrete opportunities. Then use Write to create logs/ideas.md "
+    "with the checklist. Finally, run `wc -l logs/ideas.md` via Bash to "
+    "confirm the file exists and report the line count."
 )
 
 
