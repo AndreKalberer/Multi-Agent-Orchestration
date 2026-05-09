@@ -43,6 +43,7 @@ FAST_PATH_RE = re.compile(r"FAST_PATH:\s*(.*)", re.DOTALL)
 MONITOR_HEALTHY_RE = re.compile(r"HEALTHY:\s*(.*)", re.DOTALL)
 
 
+# tested by test_extract_json_after.py
 def _extract_json_after(text: str, marker: str, opener: str):
     """Find `marker` in text, then return the first parseable JSON value
     starting after it. Skips whitespace and ```json``` code fences. Returns
