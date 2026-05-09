@@ -58,6 +58,10 @@ class CoordinatorConfig:
     # auto-commit the worker's changes. Off by default — explicit opt-in
     # only. With this off, the changes stay uncommitted for human review.
     auto_commit: bool = False
+    # If set, _create_specialist_worktree will create per-specialist git
+    # worktrees under this root so parallel agents get isolated copies of
+    # the working tree without conflicting on the same files.
+    worktree_root: Optional[Path] = None
 
 
 @dataclass
@@ -795,6 +799,36 @@ class Coordinator:
             return (f"[Auto-committed as {sha}; {len(test_files)} regression "
                     f"test file(s) passed]")
         return f"[Auto-committed as {sha}; no regression tests found]"
+
+    # ============================================================
+    # Worktree helpers — create isolated git worktrees per specialist
+    # ============================================================
+    def _create_specialist_worktree(self, specialist_id: str) -> Path:
+        """Create a git worktree at worktree_root/specialist_id on a new branch.
+
+        The branch is named auto/<task_id>/<specialist_id> so every specialist
+        gets a stable, collision-free branch derived from the current run.
+        Requires project_dir to be a git repository.
+        """
+        assert self.config.worktree_root is not None
+        path = self.config.worktree_root / specialist_id
+        branch = f"auto/{self._task_id}/{specialist_id}"
+        result = subprocess.run(
+            ["git", "worktree", "add", str(path), "-b", branch, "HEAD"],
+            cwd=str(self.config.project_dir),
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git worktree add failed for {specialist_id}: "
+                f"{result.stderr.strip()}"
+            )
+        log_event("worktree_created", task_id=self._task_id,
+                  payload={"specialist_id": specialist_id,
+                           "path": str(path),
+                           "branch": branch})
+        return path
 
     # ============================================================
     # Monitor loop — runs in parallel with execution
