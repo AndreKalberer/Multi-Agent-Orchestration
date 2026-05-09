@@ -156,11 +156,18 @@ class Agent:
                   payload={"role": self.role, "depth": self.depth,
                            "workdir": str(self.workdir),
                            "cmd_preview": cmd[:4]})  # don't log full prompt
+        # Bump the StreamReader buffer limit. Default is 64 KB per line.
+        # claude code can emit a single stream-json line >64 KB when a
+        # tool_result embeds large file contents; the default raises
+        # ValueError("Separator is found, but chunk is longer than limit")
+        # which kills the stream loop and orphans the parent task. 10 MB
+        # is comfortably above any realistic single-line payload.
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=self.workdir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=10 * 1024 * 1024,
         )
         update_agent(self.agent_id, status="running",
                      pid=self._proc.pid, last_heartbeat=time.time())
@@ -178,6 +185,16 @@ class Agent:
                 )
             except asyncio.TimeoutError:
                 yield AgentMessage("error", "heartbeat timeout — killing agent")
+                await self.kill()
+                return
+            except ValueError as e:
+                # Most often: "Separator is found, but chunk is longer
+                # than limit" when the StreamReader buffer overflows.
+                # We bumped the limit on subprocess creation, but if it
+                # ever re-trips, surface it loudly instead of silently
+                # crashing the whole task.
+                yield AgentMessage("error",
+                    f"stream readline crashed: {e!r} — killing agent")
                 await self.kill()
                 return
 
