@@ -43,8 +43,8 @@ FAST_PATH_RE = re.compile(r"FAST_PATH:\s*(.*)", re.DOTALL)
 MONITOR_HEALTHY_RE = re.compile(r"HEALTHY:\s*(.*)", re.DOTALL)
 
 
-# tested by test_parse_json_after.py
-def _parse_json_after(text: str, marker: str, opener: str):
+# tested by test_extract_json_after.py
+def _extract_json_after(text: str, marker: str, opener: str):
     """Find `marker` in text, then return the first parseable JSON value
     starting after it. Skips whitespace and ```json``` code fences. Returns
     the parsed value or None if not present / unparseable.
@@ -247,39 +247,39 @@ class Agent:
                     # Check for protocol messages. Order matters:
                     # SPAWN_BATCH (array) before SPAWN_REQUEST (object);
                     # more-specific markers before generic ones.
-                    if (data := _parse_json_after(text, "SPAWN_BATCH:", "[")) is not None:
+                    if (data := _extract_json_after(text, "SPAWN_BATCH:", "[")) is not None:
                         if isinstance(data, list):
                             yield AgentMessage("spawn_batch", text,
                                                {"requests": data})
                         else:
                             yield AgentMessage("error",
                                 "malformed SPAWN_BATCH: not a JSON array")
-                    elif (data := _parse_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
                         yield AgentMessage("spawn_request", text, data)
-                    elif (data := _parse_json_after(text, "ESCALATE:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "ESCALATE:", "{")) is not None:
                         yield AgentMessage("escalate", text, data)
                     # Dispatcher decisions
-                    elif (data := _parse_json_after(text, "SOLO:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "SOLO:", "{")) is not None:
                         yield AgentMessage("dispatch_solo", text, data)
-                    elif (data := _parse_json_after(text, "TEAM:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "TEAM:", "{")) is not None:
                         yield AgentMessage("dispatch_team", text, data)
                     elif m := FAST_PATH_RE.search(text):
                         yield AgentMessage("dispatch_fast_path",
                                            m.group(1).strip())
                     # Monitor decisions
-                    elif (data := _parse_json_after(text, "HARD_STOP:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "HARD_STOP:", "{")) is not None:
                         yield AgentMessage("monitor_hard_stop", text, data)
-                    elif (data := _parse_json_after(text, "ADVISORY:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "ADVISORY:", "{")) is not None:
                         yield AgentMessage("monitor_advisory", text, data)
                     elif m := MONITOR_HEALTHY_RE.search(text):
                         yield AgentMessage("monitor_healthy",
                                            m.group(1).strip())
-                    elif (data := _parse_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
                         yield AgentMessage("complexity", text, data)
                     # Verifier decisions
-                    elif (data := _parse_json_after(text, "VERIFY_PASS:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "VERIFY_PASS:", "{")) is not None:
                         yield AgentMessage("verify_pass", text, data)
-                    elif (data := _parse_json_after(text, "VERIFY_FAIL:", "{")) is not None:
+                    elif (data := _extract_json_after(text, "VERIFY_FAIL:", "{")) is not None:
                         yield AgentMessage("verify_fail", text, data)
                     elif m := COMPLETE_RE.search(text):
                         yield AgentMessage("complete", m.group(1).strip())
