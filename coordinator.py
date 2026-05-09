@@ -21,6 +21,7 @@ each run is decided per-task by the dispatcher.
 """
 import asyncio
 import json
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,7 +46,7 @@ class CoordinatorConfig:
     max_depth: int = 3
     monitor_interval: float = 90.0           # seconds between monitor wakes
     monitor_advisory_threshold: int = 1      # how many advisories before HARD_STOP is allowed
-    workspace_root: Path = Path("/tmp/orchestrator-workspaces")
+    workspace_root: Path = Path(tempfile.gettempdir()) / "orchestrator-workspaces"
     # If set, ALL agents on this run use this directory as their working
     # directory instead of an isolated empty workdir under workspace_root.
     # Use this to point the orchestrator at a real codebase ("self-
