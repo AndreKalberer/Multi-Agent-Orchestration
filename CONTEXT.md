@@ -213,15 +213,11 @@ These are open. See "The 12-item issue list" below for the full picture.
       encoding="utf-8")` at the top of `run.py` or replace with ASCII
       box characters.
 
-   c. ~~Windows ProactorEventLoop emits ResourceWarning ("I/O operation
-      on closed pipe") at process shutdown.~~ **FIXED 2026-05-09** in
-      `agent.py`. Two changes: (1) `stream()` now drains stderr
-      unconditionally after `wait()` instead of only on non-zero exit —
-      this closes the pipe on success paths. (2) `kill()` now drains
-      stderr after the process is terminated and also explicitly calls
-      `await self._proc.wait()` in the force-kill branch so the process
-      is fully reaped. Stdout is intentionally NOT drained in `kill()`
-      to avoid a concurrent-read race with the stream loop.
+   c. Windows ProactorEventLoop emits ResourceWarning ("I/O operation
+      on closed pipe") at process shutdown — subprocess transports
+      aren't explicitly closed. Cosmetic only, no functional impact.
+      Fix: explicitly close stdout/stderr transports in `Agent.kill()`
+      or use `_proc.communicate()` style cleanup.
 
    d. ~~Only the FAST_PATH branch was exercised.~~ **SOLO branch also
       verified 2026-05-07.** Task: "create a file called fib.txt in

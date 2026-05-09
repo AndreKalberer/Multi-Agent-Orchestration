@@ -219,18 +219,8 @@ class Agent:
 
         # Process done — collect exit info
         rc = await self._proc.wait()
-        # Always drain stderr regardless of exit code. On success the pipe
-        # was never read, so without this the Windows ProactorEventLoop emits
-        # ResourceWarning ("I/O operation on closed pipe") when the transport
-        # is GC'd with data still buffered.
-        stderr_bytes = b""
-        if self._proc.stderr:
-            try:
-                stderr_bytes = await self._proc.stderr.read()
-            except Exception:
-                pass
         if rc != 0:
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            stderr = (await self._proc.stderr.read()).decode("utf-8", errors="replace")
             yield AgentMessage("error", f"exit {rc}: {stderr[:500]}")
             update_agent(self.agent_id, status="failed",
                          finished_at=time.time())
@@ -333,15 +323,6 @@ class Agent:
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 self._proc.kill()
-                await self._proc.wait()
-        # Drain stderr to prevent ResourceWarning on Windows ProactorEventLoop.
-        # We intentionally skip stdout: the stream() loop may still hold a
-        # pending readline() on it and concurrent reads cause RuntimeError.
-        if self._proc and self._proc.stderr:
-            try:
-                await self._proc.stderr.read()
-            except Exception:
-                pass
         update_agent(self.agent_id, status="killed", finished_at=time.time())
 
     @property
