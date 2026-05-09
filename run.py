@@ -10,6 +10,9 @@ Optional env vars:
                                 # directory instead of an isolated sandbox.
                                 # Use for self-improvement / on-repo tasks.
                                 # Agents have full Edit/Write/Bash here.
+    AUTO_COMMIT=1               # if set (with PROJECT_DIR), the coordinator
+                                # auto-commits the agent's changes when the
+                                # verifier returns PASS. Off by default.
 """
 import asyncio
 import os
@@ -31,6 +34,8 @@ def main() -> int:
     project_dir_raw = os.environ.get("PROJECT_DIR", "").strip()
     project_dir = Path(project_dir_raw).resolve() if project_dir_raw else None
 
+    auto_commit = os.environ.get("AUTO_COMMIT", "").lower() in ("1", "true", "yes", "on")
+
     cfg = CoordinatorConfig(
         token_budget=int(os.environ.get("TOKEN_BUDGET", 500_000)),
         agent_slot_budget=int(os.environ.get("AGENT_SLOTS", 10)),
@@ -38,6 +43,7 @@ def main() -> int:
         workspace_root=Path(os.environ.get(
             "WORKSPACE_ROOT", Path(tempfile.gettempdir()) / "orchestrator-workspaces")),
         project_dir=project_dir,
+        auto_commit=auto_commit,
     )
 
     print(f"┌─ orchestrator ─────────────────────────────────────")
@@ -48,6 +54,8 @@ def main() -> int:
     if project_dir:
         print(f"│ project: {project_dir}")
         print(f"│ ⚠  agents have full write/exec access in this dir")
+        if auto_commit:
+            print(f"│ auto-commit: ON (verifier PASS → git commit)")
     print(f"└────────────────────────────────────────────────────")
 
     coord = Coordinator(config=cfg)

@@ -21,6 +21,7 @@ each run is decided per-task by the dispatcher.
 """
 import asyncio
 import json
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -52,6 +53,10 @@ class CoordinatorConfig:
     # Use this to point the orchestrator at a real codebase ("self-
     # improvement" mode). Agents have full Edit/Write/Bash access here.
     project_dir: Optional[Path] = None
+    # When project_dir is a git repo AND the verifier returns VERIFY_PASS,
+    # auto-commit the worker's changes. Off by default — explicit opt-in
+    # only. With this off, the changes stay uncommitted for human review.
+    auto_commit: bool = False
 
 
 @dataclass
@@ -170,6 +175,11 @@ class Coordinator:
                     and not self._hard_stop_reason):
                 verdict = await self._run_verifier(description, result)
                 result = result + "\n\n" + verdict
+                # Auto-commit (opt-in via config). Only fires if the
+                # verifier returned PASS and there are changes on disk.
+                commit_note = self._maybe_auto_commit(description, verdict)
+                if commit_note:
+                    result = result + "\n" + commit_note
         finally:
             monitor_task.cancel()
             try:
@@ -672,6 +682,71 @@ class Coordinator:
             log_event("verifier_no_verdict", task_id=self._task_id,
                       agent_id=verifier_id, payload={})
         return verdict_line
+
+    # ============================================================
+    # Auto-commit — only fires if config.auto_commit is True AND the
+    # verifier verdict is PASS AND there are changes on disk. Stages
+    # everything (the agent's edits) and commits with a generated
+    # message that identifies it as an orchestrator self-fix.
+    # ============================================================
+    def _maybe_auto_commit(self, original_task: str, verdict: str) -> str:
+        if not self.config.auto_commit:
+            return ""
+        if not self.config.project_dir:
+            return ""
+        if not verdict.startswith("[Verifier: PASS]"):
+            return "[auto-commit skipped: verifier did not return PASS]"
+        pd = str(self.config.project_dir)
+
+        # Confirm it's a git repo and has changes
+        st = subprocess.run(
+            ["git", "-C", pd, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if st.returncode != 0:
+            return "[auto-commit skipped: not a git repo]"
+        changed = (st.stdout or "").strip()
+        if not changed:
+            return "[auto-commit skipped: no changes on disk]"
+
+        first_line = original_task.split("\n", 1)[0].strip()[:60]
+        # Pull verifier summary (after the "[Verifier: PASS] " prefix,
+        # up to the first newline).
+        v_summary = verdict.split("\n", 1)[0].replace("[Verifier: PASS] ", "")
+        msg = (
+            f"[orchestrator self-fix] {first_line}\n"
+            f"\n"
+            f"Task: {original_task[:600]}\n"
+            f"\n"
+            f"Verifier: PASS — {v_summary[:300]}\n"
+            f"\n"
+            f"Auto-committed by coordinator (config.auto_commit=True).\n"
+            f"\n"
+            f"Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>"
+        )
+        # Stage everything modified/created in the project_dir
+        subprocess.run(
+            ["git", "-C", pd, "add", "-A"],
+            capture_output=True, timeout=10,
+        )
+        commit = subprocess.run(
+            ["git", "-C", pd, "commit", "-m", msg],
+            capture_output=True, text=True, timeout=20,
+        )
+        if commit.returncode != 0:
+            err = (commit.stderr or commit.stdout or "").strip()[:300]
+            log_event("auto_commit_failed", task_id=self._task_id,
+                      payload={"err": err})
+            return f"[auto-commit FAILED: {err}]"
+        sha_proc = subprocess.run(
+            ["git", "-C", pd, "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        sha = (sha_proc.stdout or "").strip() or "?"
+        log_event("auto_commit", task_id=self._task_id,
+                  payload={"sha": sha, "first_line": first_line,
+                           "changed_files": changed[:500]})
+        return f"[Auto-committed as {sha}]"
 
     # ============================================================
     # Monitor loop — runs in parallel with execution

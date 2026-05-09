@@ -116,7 +116,7 @@ def _git_safety_check(pd: Path) -> dict:
 
 
 def launch_run(description: str, project_dir: str = "",
-               force: bool = False) -> dict:
+               force: bool = False, auto_commit: bool = False) -> dict:
     """Spawn run.py as a detached subprocess. Returns immediately.
     The new task appears in /api/tasks once run.py writes its first row.
     If project_dir is given, it's passed as PROJECT_DIR env var so agents
@@ -140,6 +140,10 @@ def launch_run(description: str, project_dir: str = "",
         env["PROJECT_DIR"] = str(pd)
     else:
         env.pop("PROJECT_DIR", None)  # don't leak from server's own env
+    if auto_commit and project_dir:
+        env["AUTO_COMMIT"] = "1"
+    else:
+        env.pop("AUTO_COMMIT", None)
 
     popen_kwargs = dict(
         cwd=repo_dir,
@@ -517,6 +521,10 @@ INDEX_HTML = r"""<!doctype html>
         <button class="link" type="button" id="use-repo-btn" title="Run agents on the orchestrator's own code">use repo</button>
       </div>
       <div class="warn" id="pdir-warn">⚠ agents will have full Edit / Write / Bash access in this directory</div>
+      <label class="toggle" id="autocommit-wrap" style="display:none; margin-top: 6px;">
+        <input type="checkbox" id="autocommit-cb">
+        auto-commit on verifier PASS
+      </label>
       <div class="row">
         <button id="run-btn" type="button">Run</button>
         <label class="toggle" id="force-wrap" style="display:none">
@@ -913,11 +921,13 @@ async function submitTask() {
   const pdirInput = document.getElementById('project-dir');
   const forceWrap = document.getElementById('force-wrap');
   const forceCb = document.getElementById('force-cb');
+  const autoCb = document.getElementById('autocommit-cb');
   const btn = document.getElementById('run-btn');
   const status = document.getElementById('run-status');
   const description = input.value.trim();
   const project_dir = pdirInput.value.trim();
   const force = !!forceCb.checked;
+  const auto_commit = !!autoCb.checked;
   if (!description) {
     status.className = 'status err';
     status.textContent = 'empty';
@@ -931,7 +941,7 @@ async function submitTask() {
     const r = await fetch('/api/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({description, project_dir, force}),
+      body: JSON.stringify({description, project_dir, force, auto_commit}),
     });
     const j = await r.json();
     if (!j.ok) {
@@ -972,15 +982,19 @@ document.getElementById('task-input').addEventListener('keydown', (e) => {
 
 const pdirInputEl = document.getElementById('project-dir');
 const pdirWarn = document.getElementById('pdir-warn');
-pdirInputEl.addEventListener('input', () => {
-  pdirWarn.classList.toggle('show', !!pdirInputEl.value.trim());
-});
+const autoWrapEl = document.getElementById('autocommit-wrap');
+function refreshPdirUi() {
+  const has = !!pdirInputEl.value.trim();
+  pdirWarn.classList.toggle('show', has);
+  autoWrapEl.style.display = has ? 'inline-flex' : 'none';
+}
+pdirInputEl.addEventListener('input', refreshPdirUi);
 
 document.getElementById('use-repo-btn').addEventListener('click', async () => {
   try {
     const cfg = await fetchJSON('/api/config');
     pdirInputEl.value = cfg.repo_dir || '';
-    pdirWarn.classList.toggle('show', !!pdirInputEl.value);
+    refreshPdirUi();
     pdirInputEl.focus();
   } catch {}
 });
@@ -1088,8 +1102,9 @@ class Handler(BaseHTTPRequestHandler):
 
         project_dir = (body.get("project_dir") or "").strip()
         force = bool(body.get("force"))
+        auto_commit = bool(body.get("auto_commit"))
         self._send_json(launch_run(description, project_dir=project_dir,
-                                   force=force))
+                                   force=force, auto_commit=auto_commit))
 
 
 def main() -> int:
