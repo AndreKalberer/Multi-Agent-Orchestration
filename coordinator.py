@@ -22,6 +22,7 @@ each run is decided per-task by the dispatcher.
 import asyncio
 import json
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -746,7 +747,50 @@ class Coordinator:
         log_event("auto_commit", task_id=self._task_id,
                   payload={"sha": sha, "first_line": first_line,
                            "changed_files": changed[:500]})
-        return f"[Auto-committed as {sha}]"
+
+        # Regression test net: run any test_*.py files in project_dir.
+        # If they fail, revert the auto-commit so we don't ship a
+        # regression. This is the only thing keeping unattended SOLO
+        # safe — without it, the verifier checks ONLY the just-changed
+        # claim, not whether something else broke.
+        test_files = sorted(Path(pd).glob("test_*.py"))
+        for tf in test_files:
+            r = subprocess.run(
+                [sys.executable, str(tf.name)],
+                cwd=pd, capture_output=True, text=True, timeout=120,
+            )
+            if r.returncode != 0:
+                err_tail = ((r.stderr or "") + (r.stdout or ""))[-600:]
+                # Revert via a NEW commit (non-destructive).
+                rev = subprocess.run(
+                    ["git", "-C", pd, "revert", "--no-edit", sha],
+                    capture_output=True, text=True, timeout=20,
+                )
+                if rev.returncode == 0:
+                    log_event("auto_commit_reverted",
+                              task_id=self._task_id,
+                              payload={"sha": sha, "failed_test": tf.name,
+                                       "stderr_tail": err_tail})
+                    return (f"[Auto-committed as {sha}, but {tf.name} "
+                            f"FAILED → reverted via new commit. "
+                            f"test stderr: {err_tail[:300]}]")
+                else:
+                    # Revert failed — surface loudly. Leaves repo dirty.
+                    log_event("auto_commit_revert_failed",
+                              task_id=self._task_id,
+                              payload={"sha": sha, "failed_test": tf.name,
+                                       "revert_err": (rev.stderr or "")[:300]})
+                    return (f"[Auto-committed as {sha} but {tf.name} FAILED "
+                            f"and REVERT also FAILED — manual cleanup needed. "
+                            f"revert error: {(rev.stderr or '')[:200]}]")
+        if test_files:
+            log_event("auto_commit_regression_passed",
+                      task_id=self._task_id,
+                      payload={"sha": sha,
+                               "tests_run": [t.name for t in test_files]})
+            return (f"[Auto-committed as {sha}; {len(test_files)} regression "
+                    f"test file(s) passed]")
+        return f"[Auto-committed as {sha}; no regression tests found]"
 
     # ============================================================
     # Monitor loop — runs in parallel with execution

@@ -115,12 +115,32 @@ def _git_safety_check(pd: Path) -> dict:
                       "commit/stash first, or override"}
 
 
+# Rate limiter — process-level, in-memory. Prevents an unattended loop
+# from blasting the orchestrator with too many simultaneous runs. The
+# limits are deliberately generous for normal use and only bite under
+# autonomy.
+_LAUNCH_TIMES: list[float] = []
+_LAUNCH_RATE_WINDOW_SEC = 60.0
+_LAUNCH_RATE_MAX = 5  # max launches per window
+
+
 def launch_run(description: str, project_dir: str = "",
                force: bool = False, auto_commit: bool = False) -> dict:
     """Spawn run.py as a detached subprocess. Returns immediately.
     The new task appears in /api/tasks once run.py writes its first row.
     If project_dir is given, it's passed as PROJECT_DIR env var so agents
     work in that real directory instead of an isolated sandbox."""
+    import time as _time
+    now = _time.time()
+    # Drop times older than the window
+    while _LAUNCH_TIMES and _LAUNCH_TIMES[0] < now - _LAUNCH_RATE_WINDOW_SEC:
+        _LAUNCH_TIMES.pop(0)
+    if len(_LAUNCH_TIMES) >= _LAUNCH_RATE_MAX:
+        wait = int(_LAUNCH_RATE_WINDOW_SEC - (now - _LAUNCH_TIMES[0]))
+        return {"ok": False, "error": f"rate-limited: max "
+                f"{_LAUNCH_RATE_MAX} launches per "
+                f"{int(_LAUNCH_RATE_WINDOW_SEC)}s. Try again in {wait}s."}
+
     repo_dir = Path(__file__).parent
     run_py = repo_dir / "run.py"
     if not run_py.exists():
@@ -145,11 +165,20 @@ def launch_run(description: str, project_dir: str = "",
     else:
         env.pop("AUTO_COMMIT", None)
 
+    # Capture subprocess stderr to a per-launch log file so silent crashes
+    # leave a forensic trail. Stdout is still DEVNULL'd (we don't need
+    # the streamed output — everything important is in SQLite). Logs
+    # are written to logs/launches/run-<timestamp>.err and rotated by
+    # virtue of new filenames; manual cleanup if they pile up.
+    log_dir = repo_dir / "logs" / "launches"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    err_path = log_dir / f"run-{int(now)}.err"
+    err_log = open(err_path, "wb")
     popen_kwargs = dict(
         cwd=repo_dir,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=err_log,
         stdin=subprocess.DEVNULL,
     )
     # Run silently in its own process group so it survives Ctrl+C in the
@@ -165,7 +194,11 @@ def launch_run(description: str, project_dir: str = "",
     proc = subprocess.Popen(
         [sys.executable, str(run_py), description], **popen_kwargs
     )
-    out = {"ok": True, "pid": proc.pid}
+    # The child has duplicated the stderr handle; the parent's copy is
+    # safe to close. Prevents a file-handle leak in the dashboard.
+    err_log.close()
+    _LAUNCH_TIMES.append(now)
+    out = {"ok": True, "pid": proc.pid, "stderr_log": str(err_path)}
     if safety:
         out["safety"] = safety
     return out
