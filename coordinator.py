@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -322,6 +323,7 @@ class Coordinator:
         depth: int,
         parent_agent_id: Optional[str],
         resume_session_id: Optional[str] = None,
+        workdir_override: Optional[Path] = None,
     ) -> Optional[str]:
         assert self._task_id
         task = get_task(self._task_id)
@@ -370,7 +372,11 @@ class Coordinator:
             task_id=self._task_id, role=role, depth=depth,
             parent_agent_id=parent_agent_id,
         )
-        if self.config.project_dir is not None:
+        if workdir_override is not None:
+            # Caller (typically TEAM lead spawning a specialist into its
+            # own git worktree) explicitly provided the workdir.
+            workdir = workdir_override
+        elif self.config.project_dir is not None:
             # Self-improvement mode: every agent shares the project directory.
             workdir = self.config.project_dir
         else:
@@ -445,9 +451,11 @@ class Coordinator:
                           agent_id=agent_id,
                           payload={"role": role, "task": sub_task[:300]})
 
+                wt = self._maybe_make_specialist_worktree(agent, role)
                 child_id = await self._spawn_agent(
                     role=role, prompt=sub_task,
                     depth=agent.depth + 1, parent_agent_id=agent_id,
+                    workdir_override=wt,
                 )
                 if child_id:
                     child_result = await self._drive_agent(child_id)
@@ -465,11 +473,14 @@ class Coordinator:
                                    "roles": [r.get("role") for r in requests]})
 
                 async def _spawn_and_drive(req: dict) -> tuple[str, str]:
+                    role_name = req.get("role")
+                    wt = self._maybe_make_specialist_worktree(agent, role_name)
                     cid = await self._spawn_agent(
-                        role=req.get("role"),
+                        role=role_name,
                         prompt=req.get("task", ""),
                         depth=agent.depth + 1,
                         parent_agent_id=agent_id,
+                        workdir_override=wt,
                     )
                     if not cid:
                         return (req.get("role", "?"), "[spawn denied]")
@@ -829,6 +840,38 @@ class Coordinator:
                            "path": str(path),
                            "branch": branch})
         return path
+
+    def _maybe_make_specialist_worktree(
+        self, parent_agent: Agent, child_role: str,
+    ) -> Optional[Path]:
+        """If the parent agent is a TEAM lead AND project_dir + worktree_root
+        are both set, create a per-specialist git worktree and return its
+        path so the spawned child runs in its own isolated copy.
+
+        Returns None to mean 'use the default workdir resolution' (the
+        existing behavior — child gets project_dir or workspace_root).
+
+        On any failure (worktree_root not set, parent not a lead, git
+        command fails), logs and returns None — the spawn proceeds in
+        the shared project_dir, which is the pre-TEAM-2/6 behavior.
+        """
+        if self.config.project_dir is None:
+            return None
+        if self.config.worktree_root is None:
+            return None
+        if not self._is_lead(parent_agent.role):
+            return None
+        # specialist_id needs to be unique per spawn within the task.
+        # Use a short uuid suffix; branch name = auto/<task>/<specialist_id>.
+        sid = f"{child_role}-{uuid.uuid4().hex[:6]}"
+        try:
+            self.config.worktree_root.mkdir(parents=True, exist_ok=True)
+            return self._create_specialist_worktree(sid)
+        except Exception as e:
+            log_event("worktree_create_failed", task_id=self._task_id,
+                      agent_id=parent_agent.agent_id,
+                      payload={"role": child_role, "err": str(e)[:300]})
+            return None
 
     # ============================================================
     # Monitor loop — runs in parallel with execution
