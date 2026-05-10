@@ -112,8 +112,33 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             ])
 
         self.assertEqual(result["removed"], [])
-        self.assertEqual(result["failed"]["command"], "git worktree remove")
+        self.assertEqual(result["failed"]["reason"], "worktree is not registered")
         self.assertTrue(wt_b.exists())
+        self.assertTrue(any(
+            event["kind"] == "team_cleanup_failed"
+            for event in self.events
+        ))
+
+    def test_missing_branch_is_detected_before_removing_worktree(self):
+        coord = self._coordinator()
+        with patch("coordinator.log_event", self._log_event):
+            wt_a = coord._create_specialist_worktree("coder-a")
+            result = coord._cleanup_merged_specialist_worktrees([
+                {
+                    "specialist": "coder-a",
+                    "agent_id": "coder-a",
+                    "workdir": str(wt_a),
+                    "branch": "auto/task_cleanup/not-coder-a",
+                },
+            ])
+
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["failed"]["reason"], "branch is not present")
+        self.assertTrue(wt_a.exists())
+        worktree_list = self._run([
+            "git", "-C", str(self.repo), "worktree", "list"
+        ]).stdout
+        self.assertIn(str(wt_a).replace("\\", "/"), worktree_list)
         self.assertTrue(any(
             event["kind"] == "team_cleanup_failed"
             for event in self.events

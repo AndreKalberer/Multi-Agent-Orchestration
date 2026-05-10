@@ -792,7 +792,7 @@ class Coordinator:
             f"\n"
             f"Auto-committed by coordinator (config.auto_commit=True).\n"
             f"\n"
-            f"Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>"
+            f"Co-Authored-By: Codex <noreply@openai.com>"
         )
         # Stage everything modified/created in the project_dir
         subprocess.run(
@@ -1016,8 +1016,9 @@ class Coordinator:
     def _cleanup_merged_specialist_worktrees(self, merged: list[dict]) -> dict:
         """Remove merged specialist worktrees and delete their branches.
 
-        Cleanup stops at the first failure so any not-yet-removed worktrees are
-        left available for human inspection.
+        Cleanup preflights every target before removing anything, then stops at
+        the first command failure so remaining worktrees stay available for
+        human inspection.
         """
         result = {"removed": [], "failed": None}
         if self.config.project_dir is None:
@@ -1027,6 +1028,30 @@ class Coordinator:
             return result
 
         project_dir = str(self.config.project_dir)
+        targets = []
+        worktree_list = subprocess.run(
+            ["git", "-C", project_dir, "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if worktree_list.returncode != 0:
+            failure = {"reason": "could not list git worktrees",
+                       "command": "git worktree list",
+                       "returncode": worktree_list.returncode,
+                       "stdout": (worktree_list.stdout or "")[:500],
+                       "stderr": (worktree_list.stderr or "")[:500]}
+            result["failed"] = failure
+            log_event("team_cleanup_failed", task_id=self._task_id,
+                      payload=failure)
+            return result
+
+        registered_worktrees = set()
+        for line in (worktree_list.stdout or "").splitlines():
+            if line.startswith("worktree "):
+                try:
+                    registered_worktrees.add(str(Path(line[9:]).resolve()))
+                except OSError:
+                    registered_worktrees.add(line[9:])
+
         for item in merged:
             workdir = item.get("workdir")
             branch = item.get("branch")
@@ -1043,6 +1068,46 @@ class Coordinator:
                           payload=failure)
                 return result
 
+            workdir_path = Path(str(workdir))
+            try:
+                resolved_workdir = str(workdir_path.resolve())
+            except OSError:
+                resolved_workdir = str(workdir_path)
+            if resolved_workdir not in registered_worktrees:
+                failure = {"specialist": item.get("specialist"),
+                           "agent_id": agent_id,
+                           "workdir": str(workdir),
+                           "branch": str(branch),
+                           "reason": "worktree is not registered"}
+                result["failed"] = failure
+                log_event("team_cleanup_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=failure)
+                return result
+
+            branch_ref = f"refs/heads/{branch}"
+            branch_check = subprocess.run(
+                ["git", "-C", project_dir, "show-ref", "--verify", "--quiet",
+                 branch_ref],
+                capture_output=True, text=True, timeout=30,
+            )
+            if branch_check.returncode != 0:
+                failure = {"specialist": item.get("specialist"),
+                           "agent_id": agent_id,
+                           "workdir": str(workdir),
+                           "branch": str(branch),
+                           "reason": "branch is not present",
+                           "command": "git show-ref --verify",
+                           "returncode": branch_check.returncode}
+                result["failed"] = failure
+                log_event("team_cleanup_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=failure)
+                return result
+
+            targets.append((item, workdir, branch, agent_id))
+
+        for item, workdir, branch, agent_id in targets:
             remove = subprocess.run(
                 ["git", "-C", project_dir, "worktree", "remove", str(workdir)],
                 capture_output=True, text=True, timeout=30,
