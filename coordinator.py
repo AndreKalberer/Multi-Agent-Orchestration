@@ -134,21 +134,17 @@ class Coordinator:
                                "result": result[:1000]})
             return result
 
-        # Refuse TEAM in project_dir (self-improvement) runs.
-        # Multiple parallel specialists writing to the same shared project
-        # directory is a race condition with no file locking. Until we add
-        # per-deliverable coordination, restrict project_dir runs to
-        # FAST_PATH or SOLO.
+        # Refuse TEAM in project_dir (self-improvement) runs unless the
+        # caller explicitly configured isolated worktrees.
         if (decision_kind == "team"
-                and self.config.project_dir is not None):
+                and self.config.project_dir is not None
+                and self.config.worktree_root is None):
             msg = (
                 "[Refused] The dispatcher routed this task to TEAM mode, "
-                "but TEAM is disabled for self-improvement runs (when "
-                "PROJECT_DIR is set). Multiple parallel specialists "
-                "writing to the same project directory would race on "
-                "shared files; no file locking is built in. Break this "
-                "task into smaller, independent SOLO-sized units and "
-                "submit each separately."
+                "but TEAM is disabled for self-improvement runs unless "
+                "WORKTREE_ROOT is set. Multiple parallel specialists "
+                "writing to the same shared project directory would race "
+                "on shared files."
             )
             log_event("team_refused_in_project_dir", task_id=self._task_id,
                       payload={"project_dir": str(self.config.project_dir)})
@@ -420,6 +416,7 @@ class Coordinator:
         agent = self._active_agents[agent_id]
         final = ""
         spawn_results: list[tuple[str, str]] = []
+        specialist_verdicts: dict[str, dict] = {}
         # Safety net: kill agents that loop on tools without progressing.
         # A normal SOLO task uses 5-30 tool calls. A loop uses 50+ all on
         # the same Read. This cap is generous for real work but stops
@@ -460,6 +457,12 @@ class Coordinator:
                 if child_id:
                     child_result = await self._drive_agent(child_id)
                     spawn_results.append((child_id, child_result))
+                    if (self._is_lead(agent.role)
+                            and self.config.project_dir is not None
+                            and self.config.worktree_root is not None):
+                        specialist_verdicts[child_id] = (
+                            await self._verify_specialist_child(
+                                child_id, sub_task, child_result))
                     log_event("child_completed", task_id=self._task_id,
                               agent_id=agent_id,
                               payload={"child_agent_id": child_id,
@@ -485,6 +488,12 @@ class Coordinator:
                     if not cid:
                         return (req.get("role", "?"), "[spawn denied]")
                     res = await self._drive_agent(cid)
+                    if (self._is_lead(agent.role)
+                            and self.config.project_dir is not None
+                            and self.config.worktree_root is not None):
+                        specialist_verdicts[cid] = (
+                            await self._verify_specialist_child(
+                                cid, req.get("task", ""), res))
                     return (cid, res)
 
                 batch = await asyncio.gather(
@@ -552,6 +561,16 @@ class Coordinator:
         task = get_task(self._task_id)
         update_task(self._task_id,
                     tokens_used=task["tokens_used"] + agent.tokens_used)
+
+        if (not _is_synthesis_round
+                and spawn_results
+                and self._is_lead(agent.role)
+                and self.config.project_dir is not None
+                and self.config.worktree_root is not None
+                and not self._hard_stop_reason):
+            merge_result = self._merge_specialist_worktrees(specialist_verdicts)
+            log_event("specialist_merge_summary", task_id=self._task_id,
+                      agent_id=agent_id, payload=merge_result)
 
         # ----- Lead synthesis pass -----
         # If a lead spawned children but didn't TASK_COMPLETE (common in
@@ -647,8 +666,35 @@ class Coordinator:
     # real runtime check (not ast.parse) and emit VERIFY_PASS or
     # VERIFY_FAIL. The verdict is folded into the final result.
     # ============================================================
+    async def _verify_specialist_child(
+        self, child_id: str, child_task: str, child_result: str,
+    ) -> dict:
+        """Run the verifier in a specialist worktree and return merge input."""
+        child = get_agent(child_id) or {}
+        workdir = child.get("workdir")
+        verdict = "[Verifier: NO VERDICT] specialist workdir missing"
+        if workdir:
+            verdict = await self._run_verifier(
+                child_task,
+                child_result,
+                workdir_override=Path(workdir),
+                verifier_context=f"specialist {child_id[-6:]}",
+            )
+        passed = verdict.startswith("[Verifier: PASS]")
+        data = {
+            "agent_id": child_id,
+            "workdir": workdir,
+            "verdict": "PASS" if passed else "FAIL",
+            "summary": verdict[:1000],
+        }
+        log_event("specialist_verifier_done", task_id=self._task_id,
+                  agent_id=child_id, payload=data)
+        return data
+
     async def _run_verifier(self, original_task: str,
-                            worker_result: str) -> str:
+                            worker_result: str,
+                            workdir_override: Optional[Path] = None,
+                            verifier_context: str = "task") -> str:
         prompt = (
             "A worker agent just attempted this task. You are the VERIFIER. "
             "Run a real runtime check and report PASS or FAIL.\n\n"
@@ -661,10 +707,14 @@ class Coordinator:
             "or VERIFY_FAIL: {...} as specified."
         )
         log_event("verifier_started", task_id=self._task_id,
-                  payload={"task_preview": original_task[:200]})
+                  payload={"task_preview": original_task[:200],
+                           "context": verifier_context,
+                           "workdir": str(workdir_override)
+                                      if workdir_override else None})
         verifier_id = await self._spawn_agent(
             role="verifier", prompt=prompt, depth=0,
             parent_agent_id=None,
+            workdir_override=workdir_override,
         )
         if not verifier_id:
             return "[Verifier could not be spawned (budget?). No independent verification.]"
@@ -814,6 +864,211 @@ class Coordinator:
     # ============================================================
     # Worktree helpers — create isolated git worktrees per specialist
     # ============================================================
+    def _merge_specialist_worktrees(self, verdicts: dict) -> dict:
+        """Merge each passing specialist branch into project_dir.
+
+        `verdicts` is keyed by specialist agent id. Values may be strings
+        ("PASS"/"FAIL") or dicts containing verdict/status plus optional
+        agent_id, workdir, and branch fields. Branches are merged in dict
+        order. A conflicting merge is aborted and recorded before moving on.
+        """
+        summary = {"merged": [], "skipped": [], "conflicts": [], "failed": []}
+        if self.config.project_dir is None:
+            summary["failed"].append({"reason": "project_dir not configured"})
+            return summary
+
+        project_dir = str(self.config.project_dir)
+        for specialist_key, verdict in verdicts.items():
+            agent_id = specialist_key
+            workdir = None
+            branch = None
+            verdict_text = verdict
+            if isinstance(verdict, dict):
+                agent_id = (verdict.get("agent_id")
+                            or verdict.get("child_agent_id")
+                            or verdict.get("specialist_id")
+                            or specialist_key)
+                workdir = verdict.get("workdir") or verdict.get("path")
+                branch = verdict.get("branch")
+                verdict_text = (verdict.get("verdict")
+                                or verdict.get("status")
+                                or verdict.get("result")
+                                or verdict.get("outcome")
+                                or verdict)
+
+            if not self._specialist_verdict_passed(verdict):
+                item = {"specialist": specialist_key,
+                        "agent_id": agent_id,
+                        "verdict": str(verdict_text)[:120]}
+                summary["skipped"].append(item)
+                log_event("specialist_merge_skipped", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=item)
+                continue
+
+            agent_row = get_agent(agent_id) if isinstance(agent_id, str) else None
+            if workdir is None and agent_row:
+                workdir = agent_row.get("workdir")
+            if not workdir:
+                item = {"specialist": specialist_key, "agent_id": agent_id,
+                        "reason": "missing specialist workdir"}
+                summary["failed"].append(item)
+                log_event("specialist_merge_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=item)
+                continue
+
+            workdir_path = Path(workdir)
+            if not workdir_path.is_dir():
+                item = {"specialist": specialist_key, "agent_id": agent_id,
+                        "workdir": str(workdir_path),
+                        "reason": "specialist workdir does not exist"}
+                summary["failed"].append(item)
+                log_event("specialist_merge_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=item)
+                continue
+
+            if branch is None:
+                branch_proc = subprocess.run(
+                    ["git", "-C", str(workdir_path), "rev-parse",
+                     "--abbrev-ref", "HEAD"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if branch_proc.returncode != 0:
+                    item = {"specialist": specialist_key, "agent_id": agent_id,
+                            "workdir": str(workdir_path),
+                            "reason": "could not resolve specialist branch",
+                            "stderr": (branch_proc.stderr or "")[:500]}
+                    summary["failed"].append(item)
+                    log_event("specialist_merge_failed", task_id=self._task_id,
+                              agent_id=agent_id if isinstance(agent_id, str) else None,
+                              payload=item)
+                    continue
+                branch = (branch_proc.stdout or "").strip()
+
+            finalized = self._commit_specialist_worktree(
+                workdir_path, str(agent_id), str(specialist_key))
+            if finalized.get("failed"):
+                item = {"specialist": specialist_key, "agent_id": agent_id,
+                        "branch": branch, **finalized}
+                summary["failed"].append(item)
+                log_event("specialist_merge_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=item)
+                continue
+
+            merge = subprocess.run(
+                ["git", "-C", project_dir, "merge", "--no-ff", branch,
+                 "-m", f"[orchestrator merge] specialist {agent_id}"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if merge.returncode == 0:
+                item = {"specialist": specialist_key, "agent_id": agent_id,
+                        "branch": branch,
+                        "stdout": (merge.stdout or "")[:800],
+                        "specialist_commit": finalized.get("commit")}
+                summary["merged"].append(item)
+                log_event("specialist_merge_success", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=item)
+                continue
+
+            conflict_files = subprocess.run(
+                ["git", "-C", project_dir, "diff", "--name-only",
+                 "--diff-filter=U"],
+                capture_output=True, text=True, timeout=10,
+            )
+            status = subprocess.run(
+                ["git", "-C", project_dir, "status", "--porcelain"],
+                capture_output=True, text=True, timeout=10,
+            )
+            abort = subprocess.run(
+                ["git", "-C", project_dir, "merge", "--abort"],
+                capture_output=True, text=True, timeout=20,
+            )
+            item = {
+                "specialist": specialist_key,
+                "agent_id": agent_id,
+                "branch": branch,
+                "conflict_files": [
+                    line for line in (conflict_files.stdout or "").splitlines()
+                    if line.strip()
+                ],
+                "status": (status.stdout or "")[:1000],
+                "stderr": (merge.stderr or "")[:1000],
+                "stdout": (merge.stdout or "")[:1000],
+                "abort_returncode": abort.returncode,
+                "abort_stderr": (abort.stderr or "")[:500],
+            }
+            summary["conflicts"].append(item)
+            log_event("specialist_merge_conflict", task_id=self._task_id,
+                      agent_id=agent_id if isinstance(agent_id, str) else None,
+                      payload=item)
+
+        return summary
+
+    def _specialist_verdict_passed(self, verdict) -> bool:
+        if isinstance(verdict, bool):
+            return verdict
+        if isinstance(verdict, str):
+            normalized = verdict.strip().upper()
+            return normalized.startswith("PASS") or normalized.startswith("VERIFY_PASS")
+        if isinstance(verdict, dict):
+            for key in ("passed", "pass", "ok"):
+                if isinstance(verdict.get(key), bool):
+                    return bool(verdict[key])
+            for key in ("verdict", "status", "result", "outcome"):
+                value = verdict.get(key)
+                if isinstance(value, str):
+                    normalized = value.strip().upper()
+                    return (normalized.startswith("PASS")
+                            or normalized.startswith("VERIFY_PASS"))
+        return False
+
+    def _commit_specialist_worktree(
+        self, workdir: Path, agent_id: str, specialist_key: str,
+    ) -> dict:
+        status = subprocess.run(
+            ["git", "-C", str(workdir), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if status.returncode != 0:
+            return {"failed": True,
+                    "reason": "could not inspect specialist worktree status",
+                    "stderr": (status.stderr or "")[:500]}
+        if not (status.stdout or "").strip():
+            head = subprocess.run(
+                ["git", "-C", str(workdir), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=10,
+            )
+            return {"changed": False,
+                    "commit": (head.stdout or "").strip() or None}
+
+        subprocess.run(
+            ["git", "-C", str(workdir), "add", "-A"],
+            capture_output=True, text=True, timeout=20,
+        )
+        commit_msg = (
+            f"[orchestrator specialist] {agent_id}\n\n"
+            f"Specialist: {specialist_key}\n"
+            "Committed by coordinator before merging specialist worktree."
+        )
+        commit = subprocess.run(
+            ["git", "-C", str(workdir), "commit", "-m", commit_msg],
+            capture_output=True, text=True, timeout=30,
+        )
+        if commit.returncode != 0:
+            return {"failed": True,
+                    "reason": "could not commit specialist worktree changes",
+                    "stdout": (commit.stdout or "")[:500],
+                    "stderr": (commit.stderr or "")[:500]}
+        head = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return {"changed": True, "commit": (head.stdout or "").strip() or None}
+
     def _create_specialist_worktree(self, specialist_id: str) -> Path:
         """Create a git worktree at worktree_root/specialist_id on a new branch.
 
@@ -871,7 +1126,7 @@ class Coordinator:
             log_event("worktree_create_failed", task_id=self._task_id,
                       agent_id=parent_agent.agent_id,
                       payload={"role": child_role, "err": str(e)[:300]})
-            return None
+            raise
 
     # ============================================================
     # Monitor loop — runs in parallel with execution
