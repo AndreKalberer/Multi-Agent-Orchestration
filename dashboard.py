@@ -358,8 +358,9 @@ def launch_run(description: str, project_dir: str = "",
     eng = (engine or "").strip().lower()
     if eng in ("claude", "codex"):
         env["ORCHESTRATOR_ENGINE"] = eng
-    else:
-        env.pop("ORCHESTRATOR_ENGINE", None)
+    # If engine is unset, INHERIT whatever's in the dashboard's own env
+    # (so a dashboard launched with ORCHESTRATOR_ENGINE=codex propagates
+    # codex as the default to all spawned tasks). Don't pop.
 
     # Capture subprocess stderr to a per-launch log file so silent crashes
     # leave a forensic trail. Stdout is still DEVNULL'd (we don't need
