@@ -41,9 +41,6 @@ def _resolve_binary(name: str) -> str:
     so npm-installed shims (codex.cmd, claude.cmd) are found from a
     bare name. Falls back to the bare name if not found — letting the
     subprocess error message surface naturally."""
-    found = shutil.which(name)
-    if found:
-        return found
     if name == "codex":
         for env_name in ("ORCHESTRATOR_CODEX_BIN", "CODEX_BIN"):
             override = os.environ.get(env_name, "").strip()
@@ -60,7 +57,10 @@ def _resolve_binary(name: str) -> str:
                 if bundled.is_file():
                     return str(bundled)
             except OSError:
-                pass
+                return str(bundled)
+    found = shutil.which(name)
+    if found:
+        return found
     return name
 
 from store import update_agent, log_event, get_agent
