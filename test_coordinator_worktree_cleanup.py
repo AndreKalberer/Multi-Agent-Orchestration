@@ -1,3 +1,4 @@
+import asyncio
 import subprocess
 import tempfile
 import unittest
@@ -141,6 +142,73 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
         self.assertIn(str(wt_a).replace("\\", "/"), worktree_list)
         self.assertTrue(any(
             event["kind"] == "team_cleanup_failed"
+            for event in self.events
+        ))
+
+    def test_run_task_allows_team_project_dir_when_worktree_root_is_set(self):
+        coord = self._coordinator()
+
+        async def fake_dispatcher(_description):
+            return ("team", {
+                "lead": {"role_name": "lead"},
+                "available_specialists": ["coder"],
+            })
+
+        async def fake_team(_description, _data):
+            wt = coord._create_specialist_worktree("coder-a")
+            (wt / "merged.txt").write_text("merged\n", encoding="utf-8")
+            coord._commit_specialist_worktree(wt, "coder-a", "coder-a")
+            summary = coord._merge_specialist_worktrees({
+                "coder-a": {
+                    "verdict": "PASS",
+                    "agent_id": "coder-a",
+                    "workdir": str(wt),
+                    "branch": "auto/{}/coder-a".format(coord._task_id),
+                },
+            })
+            return "TEAM merged: {}".format(summary)
+
+        async def fake_verifier(_description, _result):
+            return "[Verifier: PASS] runtime check passed"
+
+        with (
+            patch("coordinator.create_task", return_value="task_run_task"),
+            patch("coordinator.update_task", lambda *args, **kwargs: None),
+            patch("coordinator.log_event", self._log_event),
+            patch.object(coord, "_run_dispatcher", fake_dispatcher),
+            patch.object(coord, "_run_team", fake_team),
+            patch.object(coord, "_run_verifier", fake_verifier),
+            patch.object(coord, "_monitor_loop", side_effect=asyncio.CancelledError),
+        ):
+            result = asyncio.run(coord.run_task("TEAM-shaped merge task"))
+
+        self.assertNotIn("[Refused]", result)
+        self.assertIn("TEAM merged:", result)
+        self.assertIn("'merged':", result)
+        self.assertIn("[Verifier: PASS]", result)
+        self.assertTrue((self.repo / "merged.txt").exists())
+
+    def test_run_task_refuses_team_project_dir_without_worktree_root(self):
+        coord = Coordinator(CoordinatorConfig(project_dir=self.repo))
+
+        async def fake_dispatcher(_description):
+            return ("team", {
+                "lead": {"role_name": "lead"},
+                "available_specialists": ["coder"],
+            })
+
+        with (
+            patch("coordinator.create_task", return_value="task_run_task"),
+            patch("coordinator.update_task", lambda *args, **kwargs: None),
+            patch("coordinator.log_event", self._log_event),
+            patch.object(coord, "_run_dispatcher", fake_dispatcher),
+            patch.object(coord, "_monitor_loop", side_effect=asyncio.CancelledError),
+        ):
+            result = asyncio.run(coord.run_task("TEAM-shaped merge task"))
+
+        self.assertIn("[Refused]", result)
+        self.assertTrue(any(
+            event["kind"] == "team_refused_in_project_dir"
             for event in self.events
         ))
 

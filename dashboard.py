@@ -349,8 +349,11 @@ def launch_run(description: str, project_dir: str = "",
             return {"ok": False, "error": safety["detail"],
                     "kind": safety["kind"], "blocking": True}
         env["PROJECT_DIR"] = str(pd)
+        env["WORKTREE_ROOT"] = os.environ.get(
+            "WORKTREE_ROOT", str(pd / "logs" / "worktrees"))
     else:
         env.pop("PROJECT_DIR", None)  # don't leak from server's own env
+        env.pop("WORKTREE_ROOT", None)
     if auto_commit and project_dir:
         env["AUTO_COMMIT"] = "1"
     else:

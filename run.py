@@ -10,6 +10,8 @@ Optional env vars:
                                 # directory instead of an isolated sandbox.
                                 # Use for self-improvement / on-repo tasks.
                                 # Agents have full Edit/Write/Bash here.
+    WORKTREE_ROOT=/path/to/wts  # optional; when set with PROJECT_DIR, TEAM
+                                # specialists run in isolated git worktrees.
     AUTO_COMMIT=1               # if set (with PROJECT_DIR), the coordinator
                                 # auto-commits the agent's changes when the
                                 # verifier returns PASS. Off by default.
@@ -37,6 +39,8 @@ def main() -> int:
 
     project_dir_raw = os.environ.get("PROJECT_DIR", "").strip()
     project_dir = Path(project_dir_raw).resolve() if project_dir_raw else None
+    worktree_root_raw = os.environ.get("WORKTREE_ROOT", "").strip()
+    worktree_root = Path(worktree_root_raw).resolve() if worktree_root_raw else None
 
     auto_commit = os.environ.get("AUTO_COMMIT", "").lower() in ("1", "true", "yes", "on")
 
@@ -48,6 +52,7 @@ def main() -> int:
             "WORKSPACE_ROOT", Path(tempfile.gettempdir()) / "orchestrator-workspaces")),
         project_dir=project_dir,
         auto_commit=auto_commit,
+        worktree_root=worktree_root,
     )
 
     print(f"┌─ orchestrator ─────────────────────────────────────")
@@ -58,6 +63,8 @@ def main() -> int:
     if project_dir:
         print(f"│ project: {project_dir}")
         print(f"│ ⚠  agents have full write/exec access in this dir")
+        if worktree_root:
+            print(f"│ worktrees: {worktree_root}")
         if auto_commit:
             print(f"│ auto-commit: ON (verifier PASS → git commit)")
     engine_override = os.environ.get("ORCHESTRATOR_ENGINE", "").strip().lower()

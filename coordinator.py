@@ -136,9 +136,12 @@ class Coordinator:
 
         # Refuse TEAM in project_dir (self-improvement) runs unless the
         # caller explicitly configured isolated worktrees.
-        if (decision_kind == "team"
-                and self.config.project_dir is not None
-                and self.config.worktree_root is None):
+        team_in_project_dir_without_worktrees = (
+            decision_kind == "team"
+            and self.config.project_dir is not None
+            and self.config.worktree_root is None
+        )
+        if team_in_project_dir_without_worktrees:
             msg = (
                 "[Refused] The dispatcher routed this task to TEAM mode, "
                 "but TEAM is disabled for self-improvement runs unless "
