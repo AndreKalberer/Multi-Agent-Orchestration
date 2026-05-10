@@ -872,7 +872,8 @@ class Coordinator:
         agent_id, workdir, and branch fields. Branches are merged in dict
         order. A conflicting merge is aborted and recorded before moving on.
         """
-        summary = {"merged": [], "skipped": [], "conflicts": [], "failed": []}
+        summary = {"merged": [], "skipped": [], "conflicts": [], "failed": [],
+                   "cleanup": {"removed": [], "failed": None}}
         if self.config.project_dir is None:
             summary["failed"].append({"reason": "project_dir not configured"})
             return summary
@@ -966,6 +967,7 @@ class Coordinator:
             if merge.returncode == 0:
                 item = {"specialist": specialist_key, "agent_id": agent_id,
                         "branch": branch,
+                        "workdir": str(workdir_path),
                         "stdout": (merge.stdout or "")[:800],
                         "specialist_commit": finalized.get("commit")}
                 summary["merged"].append(item)
@@ -1006,7 +1008,87 @@ class Coordinator:
                       agent_id=agent_id if isinstance(agent_id, str) else None,
                       payload=item)
 
+        if summary["merged"]:
+            summary["cleanup"] = self._cleanup_merged_specialist_worktrees(
+                summary["merged"])
         return summary
+
+    def _cleanup_merged_specialist_worktrees(self, merged: list[dict]) -> dict:
+        """Remove merged specialist worktrees and delete their branches.
+
+        Cleanup stops at the first failure so any not-yet-removed worktrees are
+        left available for human inspection.
+        """
+        result = {"removed": [], "failed": None}
+        if self.config.project_dir is None:
+            result["failed"] = {"reason": "project_dir not configured"}
+            log_event("team_cleanup_failed", task_id=self._task_id,
+                      payload=result["failed"])
+            return result
+
+        project_dir = str(self.config.project_dir)
+        for item in merged:
+            workdir = item.get("workdir")
+            branch = item.get("branch")
+            agent_id = item.get("agent_id")
+            if not workdir or not branch:
+                failure = {"specialist": item.get("specialist"),
+                           "agent_id": agent_id,
+                           "workdir": workdir,
+                           "branch": branch,
+                           "reason": "missing cleanup target"}
+                result["failed"] = failure
+                log_event("team_cleanup_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=failure)
+                return result
+
+            remove = subprocess.run(
+                ["git", "-C", project_dir, "worktree", "remove", str(workdir)],
+                capture_output=True, text=True, timeout=30,
+            )
+            if remove.returncode != 0:
+                failure = {"specialist": item.get("specialist"),
+                           "agent_id": agent_id,
+                           "workdir": str(workdir),
+                           "branch": str(branch),
+                           "command": "git worktree remove",
+                           "returncode": remove.returncode,
+                           "stdout": (remove.stdout or "")[:500],
+                           "stderr": (remove.stderr or "")[:500]}
+                result["failed"] = failure
+                log_event("team_cleanup_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=failure)
+                return result
+
+            delete = subprocess.run(
+                ["git", "-C", project_dir, "branch", "-D", str(branch)],
+                capture_output=True, text=True, timeout=30,
+            )
+            if delete.returncode != 0:
+                failure = {"specialist": item.get("specialist"),
+                           "agent_id": agent_id,
+                           "workdir": str(workdir),
+                           "branch": str(branch),
+                           "command": "git branch -D",
+                           "returncode": delete.returncode,
+                           "stdout": (delete.stdout or "")[:500],
+                           "stderr": (delete.stderr or "")[:500]}
+                result["failed"] = failure
+                log_event("team_cleanup_failed", task_id=self._task_id,
+                          agent_id=agent_id if isinstance(agent_id, str) else None,
+                          payload=failure)
+                return result
+
+            result["removed"].append({
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": str(workdir),
+                "branch": str(branch),
+            })
+
+        return result
 
     def _specialist_verdict_passed(self, verdict) -> bool:
         if isinstance(verdict, bool):
