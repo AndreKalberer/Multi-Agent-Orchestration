@@ -235,9 +235,11 @@ def _wait_for_task_completion(most_recent_before: str | None,
 
 
 def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
-                   auto_commit: bool) -> None:
+                   auto_commit: bool, engine: str = "") -> None:
     """Background thread: pull next task from the ideas queue, run it,
-    mark attempted. Refill via the SCOUT when the queue is empty."""
+    mark attempted. Refill via the SCOUT when the queue is empty.
+    `engine` is "claude" / "codex" / "" — when set, every spawned task
+    runs on that engine via ORCHESTRATOR_ENGINE env var."""
     _set_autonomy(running=True, started_at=time.time(), completed=0,
                   max_iterations=max_iter, interval_seconds=interval_sec,
                   project_dir=project_dir, last_error=None,
@@ -259,7 +261,8 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                 # Scout doesn't auto_commit (it writes to gitignored
                 # logs/ideas.md and we don't want commit churn anyway).
                 res = launch_run(SCOUT_PROMPT, project_dir=project_dir,
-                                 force=False, auto_commit=False)
+                                 force=False, auto_commit=False,
+                                 engine=engine)
                 if not res.get("ok"):
                     _set_autonomy(last_error=res.get("error", "scout launch failed"),
                                   last_status="scout_failed")
@@ -281,7 +284,8 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
             existing = list_tasks()
             most_recent_before = existing[0]["id"] if existing else None
             res = launch_run(task_text, project_dir=project_dir,
-                             force=False, auto_commit=auto_commit)
+                             force=False, auto_commit=auto_commit,
+                             engine=engine)
             if not res.get("ok"):
                 _set_autonomy(last_error=res.get("error", "launch failed"),
                               last_status="launch_failed")
@@ -311,7 +315,8 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
 
 
 def launch_run(description: str, project_dir: str = "",
-               force: bool = False, auto_commit: bool = False) -> dict:
+               force: bool = False, auto_commit: bool = False,
+               engine: str = "") -> dict:
     """Spawn run.py as a detached subprocess. Returns immediately.
     The new task appears in /api/tasks once run.py writes its first row.
     If project_dir is given, it's passed as PROJECT_DIR env var so agents
@@ -350,6 +355,11 @@ def launch_run(description: str, project_dir: str = "",
         env["AUTO_COMMIT"] = "1"
     else:
         env.pop("AUTO_COMMIT", None)
+    eng = (engine or "").strip().lower()
+    if eng in ("claude", "codex"):
+        env["ORCHESTRATOR_ENGINE"] = eng
+    else:
+        env.pop("ORCHESTRATOR_ENGINE", None)
 
     # Capture subprocess stderr to a per-launch log file so silent crashes
     # leave a forensic trail. Stdout is still DEVNULL'd (we don't need
@@ -798,6 +808,14 @@ INDEX_HTML = r"""<!doctype html>
       </label>
       <div class="row">
         <button id="run-btn" type="button">Run</button>
+        <label class="toggle" title="Override every role's engine for this run. Equivalent reasoning tier (opus↔max, sonnet↔high, haiku↔low) is applied automatically.">
+          engine
+          <select id="engine-sel" style="background:var(--bg);color:var(--fg);border:1px solid var(--bord);border-radius:3px;padding:2px 4px;font:12px var(--ui-font)">
+            <option value="">per-role</option>
+            <option value="claude">claude</option>
+            <option value="codex">codex</option>
+          </select>
+        </label>
         <label class="toggle" id="force-wrap" style="display:none">
           <input type="checkbox" id="force-cb">
           override safety
@@ -1211,6 +1229,7 @@ async function submitTask() {
   const project_dir = pdirInput.value.trim();
   const force = !!forceCb.checked;
   const auto_commit = !!autoCb.checked;
+  const engine = (document.getElementById('engine-sel') || {}).value || '';
   if (!description) {
     status.className = 'status err';
     status.textContent = 'empty';
@@ -1224,7 +1243,7 @@ async function submitTask() {
     const r = await fetch('/api/run', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({description, project_dir, force, auto_commit}),
+      body: JSON.stringify({description, project_dir, force, auto_commit, engine}),
     });
     const j = await r.json();
     if (!j.ok) {
@@ -1328,11 +1347,12 @@ document.getElementById('auto-start').addEventListener('click', async () => {
   const max_iterations = parseInt(document.getElementById('auto-iter').value, 10) || 5;
   const interval_seconds = parseInt(document.getElementById('auto-interval').value, 10) || 30;
   const auto_commit = !!document.getElementById('autocommit-cb').checked;
+  const engine = (document.getElementById('engine-sel') || {}).value || '';
   try {
     const r = await fetch('/api/autonomy/start', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({project_dir, max_iterations, interval_seconds, auto_commit}),
+      body: JSON.stringify({project_dir, max_iterations, interval_seconds, auto_commit, engine}),
     });
     const j = await r.json();
     if (!j.ok) alert('Could not start: ' + (j.error || 'unknown'));
@@ -1467,16 +1487,18 @@ class Handler(BaseHTTPRequestHandler):
                                  "error": "max_iterations and interval_seconds must be integers"})
                 return
             auto_commit = bool(body.get("auto_commit", True))
+            engine = (body.get("engine") or "").strip()
             t = threading.Thread(
                 target=_autonomy_loop,
-                args=(project_dir, max_iter, interval_sec, auto_commit),
+                args=(project_dir, max_iter, interval_sec, auto_commit, engine),
                 daemon=True,
                 name="autonomy-loop",
             )
             t.start()
             self._send_json({"ok": True, "max_iterations": max_iter,
                              "interval_seconds": interval_sec,
-                             "auto_commit": auto_commit})
+                             "auto_commit": auto_commit,
+                             "engine": engine or "(per-role default)"})
             return
 
         if url.path == "/api/autonomy/stop":
@@ -1497,8 +1519,10 @@ class Handler(BaseHTTPRequestHandler):
         project_dir = (body.get("project_dir") or "").strip()
         force = bool(body.get("force"))
         auto_commit = bool(body.get("auto_commit"))
+        engine = (body.get("engine") or "").strip()
         self._send_json(launch_run(description, project_dir=project_dir,
-                                   force=force, auto_commit=auto_commit))
+                                   force=force, auto_commit=auto_commit,
+                                   engine=engine))
 
 
 def main() -> int:

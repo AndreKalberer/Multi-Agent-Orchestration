@@ -13,6 +13,10 @@ Optional env vars:
     AUTO_COMMIT=1               # if set (with PROJECT_DIR), the coordinator
                                 # auto-commits the agent's changes when the
                                 # verifier returns PASS. Off by default.
+    ORCHESTRATOR_ENGINE=codex   # if set to "claude" or "codex", overrides
+                                # every role's engine field. One-knob switch
+                                # to flip the whole stack between engines.
+                                # Defaults to per-role engine (usually claude).
 """
 import asyncio
 import os
@@ -56,6 +60,9 @@ def main() -> int:
         print(f"│ ⚠  agents have full write/exec access in this dir")
         if auto_commit:
             print(f"│ auto-commit: ON (verifier PASS → git commit)")
+    engine_override = os.environ.get("ORCHESTRATOR_ENGINE", "").strip().lower()
+    if engine_override in ("claude", "codex"):
+        print(f"│ engine override: {engine_override} (every role uses this)")
     print(f"└────────────────────────────────────────────────────")
 
     coord = Coordinator(config=cfg)

@@ -27,6 +27,7 @@ Reference: claude code CLI flags
 """
 import asyncio
 import json
+import os
 import re
 import shutil
 import time
@@ -126,7 +127,13 @@ class Agent:
 
     @property
     def engine(self) -> str:
-        """Which CLI engine drives this agent: 'claude' (default) or 'codex'."""
+        """Which CLI engine drives this agent: 'claude' (default) or 'codex'.
+        ORCHESTRATOR_ENGINE env var, if set to 'claude' or 'codex',
+        overrides the role's engine config — flips ALL agents in the
+        process to the chosen engine. Useful for one-knob A/B testing."""
+        override = os.environ.get("ORCHESTRATOR_ENGINE", "").strip().lower()
+        if override in ("claude", "codex"):
+            return override
         return self.role_config.get("engine", "claude")
 
     def _build_command(self) -> list[str]:
@@ -197,14 +204,26 @@ class Agent:
             # gate is the actual sandbox layer.
             "--dangerously-bypass-approvals-and-sandbox",
         ]
-        # `--` separator + prompt LAST so codex's clap parser definitely
-        # treats the prompt as positional, not as another flag.
-        cmd += ["--", composed_prompt]
-        model = cfg.get("model")
-        if model and model not in ("sonnet", "haiku", "opus"):
-            # Only pass --model if it looks like a codex/openai model
-            # name; claude aliases would error against codex.
+
+        # Map claude model aliases to codex reasoning_effort. Claude's
+        # opus/sonnet/haiku tiers correspond to depth-of-thinking on
+        # codex; codex picks its underlying model from the user's
+        # config.toml, so we only override the reasoning_effort.
+        #   opus   → max  (heavy thinking, slow, expensive)
+        #   sonnet → high (balanced — codex's default)
+        #   haiku  → low  (fast, cheap)
+        # If the role's model field isn't a claude alias, treat it as
+        # an explicit codex model name and pass via -m.
+        CLAUDE_TO_CODEX_EFFORT = {"opus": "max", "sonnet": "high", "haiku": "low"}
+        model = cfg.get("model", "sonnet")
+        if model in CLAUDE_TO_CODEX_EFFORT:
+            effort = CLAUDE_TO_CODEX_EFFORT[model]
+            cmd += ["-c", f"model_reasoning_effort={effort}"]
+        else:
             cmd += ["-m", model]
+
+        # Prompt LAST (clap parser quirk — see _build_command above).
+        cmd += ["--", composed_prompt]
         return cmd
 
     async def start(self) -> None:
