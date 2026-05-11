@@ -922,6 +922,208 @@ INDEX_HTML = r"""<!doctype html>
     color: var(--fg); white-space: pre-wrap;
     font-size: 13px; line-height: 1.6;
   }
+
+  /* second-pass readability / responsive polish */
+  aside {
+    width: clamp(300px, 31vw, 390px);
+    min-width: 280px;
+  }
+  main {
+    min-width: 0;
+  }
+  .task-list-scroll {
+    padding: 10px 0 18px;
+  }
+  .task {
+    margin: 0 10px 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius);
+  }
+  .task .desc {
+    line-height: 1.45;
+    margin-bottom: 7px;
+  }
+  .task .meta {
+    gap: 8px 10px;
+    flex-wrap: wrap;
+  }
+  .task-header {
+    padding: 18px 22px 16px;
+    border-bottom: 1px solid var(--bord);
+  }
+  .task-header .desc {
+    max-width: 980px;
+    font-size: 16px;
+    line-height: 1.55;
+    margin-bottom: 12px;
+  }
+  .task-header .meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+  }
+  .task-header .meta[style] {
+    display: block;
+    overflow-wrap: anywhere;
+    line-height: 1.55;
+  }
+  .task-header .badge,
+  .task-header .stat {
+    min-height: 26px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .panes {
+    min-height: 0;
+  }
+  .pane.agents {
+    width: clamp(240px, 27vw, 340px);
+  }
+  .pane-head {
+    min-height: 46px;
+    padding: 0 14px;
+    gap: 10px;
+  }
+  #agents-body {
+    padding: 10px;
+  }
+  .agent {
+    padding: 11px 12px;
+    margin-bottom: 9px;
+    border: 1px solid var(--bord-soft);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--bg-2) 86%, var(--bg-hi));
+  }
+  .agent .top {
+    gap: 10px;
+  }
+  .agent .meta {
+    flex-wrap: wrap;
+    gap: 7px 9px;
+    line-height: 1.45;
+  }
+  .events-body {
+    padding: 12px 12px 18px;
+  }
+  .event {
+    grid-template-columns: max-content 18px minmax(0, 1fr);
+    gap: 8px 10px;
+    padding: 10px 12px;
+    margin: 0 0 8px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--bg-2) 72%, transparent);
+  }
+  .event .body-row {
+    min-width: 0;
+  }
+  .event .kind {
+    margin-right: 7px;
+  }
+  .event .text {
+    display: block;
+    margin-top: 4px;
+    max-width: 96ch;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .result {
+    padding: 0;
+  }
+  .result .head {
+    padding: 14px 22px 0;
+  }
+  .result .body-text {
+    max-width: 1000px;
+    padding: 14px 22px 22px;
+    font-size: 13px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 1180px) {
+    aside {
+      width: clamp(280px, 34vw, 340px);
+    }
+    .pane.agents {
+      width: clamp(220px, 30vw, 300px);
+    }
+  }
+
+  @media (max-width: 940px) {
+    body {
+      overflow: auto;
+    }
+    .layout {
+      min-height: 0;
+      height: auto;
+      flex-direction: column;
+    }
+    aside {
+      width: 100%;
+      min-width: 0;
+      max-height: none;
+      border-right: 0;
+      border-bottom: 1px solid var(--bord);
+    }
+    main {
+      min-height: 620px;
+    }
+    .panes {
+      flex-direction: column;
+    }
+    .pane.agents {
+      width: 100%;
+      max-height: 260px;
+      border-right: 0;
+      border-bottom: 1px solid var(--bord);
+    }
+    #agents-body {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 9px;
+      overflow-y: auto;
+    }
+    .agent {
+      margin-bottom: 0;
+    }
+  }
+
+  @media (max-width: 640px) {
+    header {
+      padding: 0 12px;
+    }
+    .launcher .row,
+    .task-filter .row,
+    .autonomy .controls {
+      gap: 8px;
+    }
+    .task-header {
+      padding: 16px 14px 14px;
+    }
+    .task-header .desc {
+      font-size: 15px;
+    }
+    .pane-head {
+      padding: 0 12px;
+    }
+    .events-body {
+      padding: 10px 8px 14px;
+    }
+    .event {
+      grid-template-columns: 1fr;
+      gap: 4px;
+    }
+    .event .ts,
+    .event .icon {
+      display: none;
+    }
+    .result .head,
+    .result .body-text {
+      padding-left: 14px;
+      padding-right: 14px;
+    }
+  }
 </style>
 </head>
 <body>
