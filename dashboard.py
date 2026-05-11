@@ -706,6 +706,77 @@ INDEX_HTML = r"""<!doctype html>
     color: var(--fg-dim); font-size: 11px; padding: 4px 0;
   }
 
+  .agent-activity {
+    padding: 15px var(--space);
+    border-bottom: 1px solid var(--bord);
+    background: #151614;
+  }
+  .agent-activity .top {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 9px;
+  }
+  .agent-activity .title {
+    font-size: 12px; letter-spacing: 0;
+    color: var(--fg-mid); font-weight: 650;
+  }
+  .agent-activity .counts {
+    margin-left: auto; color: var(--fg-dim); font: 11px var(--mono);
+  }
+  .activity-groups {
+    display: grid; gap: 8px; max-height: 230px; overflow-y: auto;
+  }
+  .activity-task {
+    border: 1px solid var(--bord-soft);
+    border-radius: var(--radius);
+    background: var(--bg-3);
+    overflow: hidden;
+  }
+  .activity-task-head {
+    display: grid; grid-template-columns: 1fr auto; gap: 8px;
+    align-items: center; padding: 8px 9px;
+    border-bottom: 1px solid var(--bord-soft);
+    cursor: pointer;
+  }
+  .activity-task-head:hover { background: var(--bg-hi); }
+  .activity-task-title {
+    color: var(--fg); font-size: 12px; line-height: 1.35;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .activity-agent {
+    display: grid; grid-template-columns: 10px 1fr auto; gap: 8px;
+    align-items: center; padding: 7px 9px;
+    border-top: 1px solid color-mix(in srgb, var(--bord-soft) 80%, transparent);
+  }
+  .activity-task-head + .activity-agent { border-top: 0; }
+  .state-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--fg-dim);
+  }
+  .state-dot.running, .state-dot.spawning, .state-dot.dispatching {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .state-dot.done { background: var(--ok); }
+  .state-dot.failed, .state-dot.killed { background: var(--err); }
+  .activity-main {
+    min-width: 0;
+    display: flex; gap: 7px; align-items: center; flex-wrap: wrap;
+  }
+  .activity-role {
+    color: var(--fg); font-weight: 550; max-width: 118px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .activity-meta {
+    color: var(--fg-dim); font: 10px var(--mono);
+  }
+  .activity-status {
+    color: var(--fg-dim); font: 10px var(--mono);
+    white-space: nowrap;
+  }
+  .activity-empty {
+    color: var(--fg-dim); font-size: 11px; padding: 4px 0;
+  }
+
   .task-list-header {
     padding: 15px var(--space) 8px;
     font-size: 12px; letter-spacing: 0;
@@ -1204,6 +1275,15 @@ INDEX_HTML = r"""<!doctype html>
         <div class="items" id="ideas-completed"></div>
       </div>
     </div>
+    <div class="agent-activity" id="agent-activity">
+      <div class="top">
+        <div class="title">Agent activity</div>
+        <div class="counts" id="activity-counts"></div>
+      </div>
+      <div class="activity-groups" id="activity-groups">
+        <div class="activity-empty">No active agents.</div>
+      </div>
+    </div>
     <div class="task-list-header">Tasks</div>
     <div class="task-filter">
       <input id="task-search" type="search" placeholder="Search descriptions, ids, results" spellcheck="false">
@@ -1238,6 +1318,7 @@ const state = {
   pollHandle: null,
   knownTasks: [],
   ideasLog: null,
+  activitySeq: 0,
   taskSearch: '',
   taskStatus: '',
   showOutput: false,    // show agent_output events (very chatty by default)
@@ -1275,6 +1356,7 @@ async function fetchJSON(url) {
 }
 
 function fmtRelative(ts) {
+  if (!ts) return 'unknown';
   const s = Math.max(0, Date.now()/1000 - ts);
   if (s < 5) return 'just now';
   if (s < 60) return Math.floor(s) + 's ago';
@@ -1359,6 +1441,67 @@ async function refreshIdeasLog() {
     renderIdeaList(completed, data.completed || [], data.exists ? 'No completed tasks yet.' : 'No ideas log found.');
   } catch (e) {
     counts.textContent = 'unavailable';
+  }
+}
+
+async function refreshAgentActivity() {
+  const groups = document.getElementById('activity-groups');
+  const counts = document.getElementById('activity-counts');
+  if (!groups || !counts) return;
+  const seq = ++state.activitySeq;
+  try {
+    const active = await fetchJSON('/api/tasks?status=active');
+    const details = await Promise.all(active.slice(0, 8).map(async (t) => {
+      try { return await fetchJSON('/api/task/' + t.id); }
+      catch { return {...t, agents: []}; }
+    }));
+    if (seq !== state.activitySeq) return;
+    renderAgentActivity(details);
+    setConn(true);
+  } catch (e) {
+    counts.textContent = 'unavailable';
+    setConn(false);
+  }
+}
+
+function renderAgentActivity(tasks) {
+  const groups = document.getElementById('activity-groups');
+  const counts = document.getElementById('activity-counts');
+  groups.innerHTML = '';
+  let agentCount = 0;
+  const visibleTasks = tasks.filter(t => (t.agents || []).length);
+  for (const task of visibleTasks) {
+    const agents = task.agents || [];
+    agentCount += agents.length;
+    const box = el('div', {class: 'activity-task'});
+    box.append(el('div', {
+      class: 'activity-task-head',
+      title: task.description || task.id,
+      onclick: () => selectTask(task.id),
+    },
+      el('div', {class: 'activity-task-title'}, task.description || '(no description)'),
+      el('span', {class: 'badge ' + safeClass(task.status)}, task.status || '?'),
+    ));
+    for (const a of agents) {
+      const status = safeClass(a.status || 'unknown');
+      const ageTs = a.last_heartbeat || a.created_at || task.updated_at || task.created_at;
+      box.append(el('div', {class: 'activity-agent'},
+        el('span', {class: 'state-dot ' + status, title: a.status || 'unknown'}),
+        el('div', {class: 'activity-main'},
+          el('span', {class: 'activity-role', title: a.role || 'agent'}, a.role || 'agent'),
+          el('span', {class: 'activity-meta'}, 'd' + (a.depth || 0)),
+          el('span', {class: 'activity-meta'}, fmtRelative(ageTs)),
+        ),
+        el('span', {class: 'activity-status'}, a.status || '?'),
+      ));
+    }
+    groups.append(box);
+  }
+  counts.textContent = agentCount
+    ? `${agentCount} agent${agentCount === 1 ? '' : 's'} / ${visibleTasks.length} task${visibleTasks.length === 1 ? '' : 's'}`
+    : 'idle';
+  if (!agentCount) {
+    groups.append(el('div', {class: 'activity-empty'}, tasks.length ? 'Active tasks are waiting for agents.' : 'No active agents.'));
   }
 }
 
@@ -1823,6 +1966,7 @@ document.getElementById('auto-stop').addEventListener('click', async () => {
 async function tick() {
   await refreshTaskList();
   await refreshIdeasLog();
+  await refreshAgentActivity();
   await refreshAutonomy();
   // If we just launched a task, auto-select it once it appears in the list.
   if (state.autoSelectAfter) {
