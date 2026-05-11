@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 
 
 DB_PATH = Path(__file__).parent / "logs" / "orchestrator.db"
+IDEAS_FILENAME = Path("logs") / "ideas.md"
 
 
 def _query(sql: str, params: tuple = ()) -> list[dict]:
@@ -50,13 +51,74 @@ def _query(sql: str, params: tuple = ()) -> list[dict]:
         c.close()
 
 
-def list_tasks() -> list[dict]:
+def list_tasks(status: str = "", q: str = "") -> list[dict]:
+    where = []
+    params: list[str] = []
+    status = (status or "").strip().lower()
+    q = (q or "").strip()
+    if status == "active":
+        where.append("status NOT IN ('done', 'killed', 'failed')")
+    elif status == "terminal":
+        where.append("status IN ('done', 'killed', 'failed')")
+    elif status:
+        where.append("status = ?")
+        params.append(status)
+    if q:
+        like = f"%{q}%"
+        where.append(
+            "(description LIKE ? OR id LIKE ? OR dispatch_decision LIKE ? "
+            "OR result LIKE ?)"
+        )
+        params.extend([like, like, like, like])
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
     return _query(
         """SELECT id, description, status, dispatch_decision, tokens_used,
                   token_budget, agent_slots_used, agent_slot_budget,
                   created_at, updated_at, result
-           FROM tasks ORDER BY created_at DESC LIMIT 200"""
+           FROM tasks"""
+        + where_sql
+        + " ORDER BY created_at DESC LIMIT 200",
+        tuple(params),
     )
+
+
+def _idea_row(status: str, text: str, line: int) -> dict:
+    return {
+        "status": status,
+        "text": text.strip(),
+        "line": line,
+    }
+
+
+def get_ideas_log(project_dir: str = "") -> dict:
+    base = Path(project_dir).expanduser() if project_dir else Path(__file__).parent
+    path = base / IDEAS_FILENAME
+    upcoming: list[dict] = []
+    completed: list[dict] = []
+    if path.exists():
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            s = line.strip().lstrip("\ufeff")
+            if s.startswith("- [ ] "):
+                upcoming.append(_idea_row("ahead", s[len("- [ ] "):], line_no))
+            elif s.startswith("- [x] "):
+                body = s[len("- [x] "):].strip()
+                status = "done"
+                text = body
+                if body.startswith("[") and "]" in body:
+                    status, text = body[1:].split("]", 1)
+                    status = status.strip() or "done"
+                    text = text.strip()
+                completed.append(_idea_row(status, text, line_no))
+    return {
+        "path": str(path),
+        "exists": path.exists(),
+        "upcoming": upcoming[:20],
+        "completed": completed[:20],
+        "counts": {
+            "upcoming": len(upcoming),
+            "completed": len(completed),
+        },
+    }
 
 
 def get_task_summary(task_id: str) -> dict:
@@ -596,10 +658,78 @@ INDEX_HTML = r"""<!doctype html>
   }
   .autonomy .stat-line .err { color: var(--err); }
 
+  .task-log {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--bord);
+    background: var(--bg);
+  }
+  .task-log .top {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+  }
+  .task-log .title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--fg-dim); font-weight: 600;
+  }
+  .task-log .counts {
+    margin-left: auto; color: var(--fg-dim); font: 11px var(--mono);
+  }
+  .task-log .group {
+    margin-top: 9px;
+  }
+  .task-log .group-head {
+    display: flex; align-items: center; gap: 6px; margin-bottom: 5px;
+    color: var(--fg-mid); font-size: 11px; font-weight: 600;
+  }
+  .task-log .items {
+    display: grid; gap: 5px; max-height: 150px; overflow-y: auto;
+  }
+  .task-log .item {
+    display: grid; gap: 3px;
+    padding: 6px 7px; border-left: 2px solid var(--bord);
+    background: var(--bg-2);
+  }
+  .task-log .item.ahead { border-left-color: var(--accent); }
+  .task-log .item.done { border-left-color: var(--ok); }
+  .task-log .item.timeout, .task-log .item.failed { border-left-color: var(--warn); }
+  .task-log .item-text {
+    color: var(--fg); font-size: 12px; line-height: 1.35;
+    overflow: hidden; text-overflow: ellipsis; display: -webkit-box;
+    -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  }
+  .task-log .item-meta {
+    display: flex; align-items: center; gap: 6px;
+    color: var(--fg-dim); font: 10px var(--mono);
+  }
+  .task-log .empty-line {
+    color: var(--fg-dim); font-size: 11px; padding: 4px 0;
+  }
+
   .task-list-header {
     padding: 12px 14px 6px;
     font-size: 11px; text-transform: uppercase; letter-spacing: .1em;
     color: var(--fg-dim);
+  }
+  .task-filter {
+    padding: 0 14px 10px;
+    display: grid; gap: 7px;
+    border-bottom: 1px solid var(--bord);
+  }
+  .task-filter input, .task-filter select {
+    width: 100%;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--bord); border-radius: var(--radius);
+    padding: 6px 8px; font: 12px var(--ui-font);
+  }
+  .task-filter input:focus, .task-filter select:focus {
+    outline: none; border-color: var(--accent);
+  }
+  .task-filter .row {
+    display: grid; grid-template-columns: 1fr auto; gap: 7px;
+    align-items: center;
+  }
+  .task-filter .count {
+    color: var(--fg-dim); font-size: 11px; font-family: var(--mono);
+    white-space: nowrap;
   }
   .task-list-scroll { overflow-y: auto; flex: 1; padding-bottom: 12px; }
   .task {
@@ -840,7 +970,36 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="stat-line" id="auto-stat"></div>
     </div>
+    <div class="task-log" id="task-log">
+      <div class="top">
+        <div class="title">Self-improvement log</div>
+        <div class="counts" id="idea-counts"></div>
+      </div>
+      <div class="group">
+        <div class="group-head">Ahead</div>
+        <div class="items" id="ideas-upcoming"></div>
+      </div>
+      <div class="group">
+        <div class="group-head">Completed / attempted</div>
+        <div class="items" id="ideas-completed"></div>
+      </div>
+    </div>
     <div class="task-list-header">Tasks</div>
+    <div class="task-filter">
+      <input id="task-search" type="search" placeholder="Search descriptions, ids, results" spellcheck="false">
+      <div class="row">
+        <select id="task-status-filter" title="Filter tasks by status">
+          <option value="">all statuses</option>
+          <option value="active">active</option>
+          <option value="running">running</option>
+          <option value="done">done</option>
+          <option value="failed">failed</option>
+          <option value="killed">killed</option>
+          <option value="terminal">terminal</option>
+        </select>
+        <span class="count" id="task-filter-count"></span>
+      </div>
+    </div>
     <div class="task-list-scroll" id="task-list"></div>
   </aside>
   <main id="main">
@@ -858,6 +1017,9 @@ const state = {
   rendered: new Set(),  // event ids already in the DOM
   pollHandle: null,
   knownTasks: [],
+  ideasLog: null,
+  taskSearch: '',
+  taskStatus: '',
   showOutput: false,    // show agent_output events (very chatty by default)
   totalEvents: 0,
 };
@@ -903,10 +1065,16 @@ function fmtRelative(ts) {
 
 async function refreshTaskList() {
   try {
-    const tasks = await fetchJSON('/api/tasks');
+    const qs = new URLSearchParams();
+    if (state.taskSearch) qs.set('q', state.taskSearch);
+    if (state.taskStatus) qs.set('status', state.taskStatus);
+    const url = '/api/tasks' + (qs.toString() ? '?' + qs.toString() : '');
+    const tasks = await fetchJSON(url);
     state.knownTasks = tasks;
     const list = document.getElementById('task-list');
+    const count = document.getElementById('task-filter-count');
     list.innerHTML = '';
+    if (count) count.textContent = tasks.length + (tasks.length === 1 ? ' task' : ' tasks');
     for (const t of tasks) {
       const div = el('div', {
         class: 'task' + (t.id === state.selected ? ' active' : ''),
@@ -921,9 +1089,56 @@ async function refreshTaskList() {
       );
       list.append(div);
     }
+    if (!tasks.length) {
+      list.append(el('div', {class: 'empty', style: 'padding: 24px 14px; min-height: 0; flex: none'},
+        el('div', {class: 'small'}, 'No tasks match the current filter.'),
+      ));
+    }
     setConn(true);
   } catch (e) {
     setConn(false);
+  }
+}
+
+function safeClass(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+}
+
+function renderIdeaList(root, rows, emptyText) {
+  root.innerHTML = '';
+  if (!rows.length) {
+    root.append(el('div', {class: 'empty-line'}, emptyText));
+    return;
+  }
+  for (const row of rows) {
+    const status = row.status || 'done';
+    root.append(el('div', {class: 'item ' + safeClass(status)},
+      el('div', {class: 'item-text', title: row.text}, row.text || '(empty task)'),
+      el('div', {class: 'item-meta'},
+        el('span', {class: 'badge ' + safeClass(status)}, status),
+        el('span', null, 'line ' + row.line),
+      ),
+    ));
+  }
+}
+
+async function refreshIdeasLog() {
+  const upcoming = document.getElementById('ideas-upcoming');
+  const completed = document.getElementById('ideas-completed');
+  const counts = document.getElementById('idea-counts');
+  if (!upcoming || !completed || !counts) return;
+  try {
+    const qs = new URLSearchParams();
+    const projectDir = document.getElementById('project-dir').value.trim();
+    if (projectDir) qs.set('project_dir', projectDir);
+    const url = '/api/ideas' + (qs.toString() ? '?' + qs.toString() : '');
+    const data = await fetchJSON(url);
+    state.ideasLog = data;
+    counts.textContent = `${data.counts.upcoming} ahead / ${data.counts.completed} done`;
+    renderIdeaList(upcoming, data.upcoming || [], data.exists ? 'No queued tasks.' : 'No ideas log found.');
+    renderIdeaList(completed, data.completed || [], data.exists ? 'No completed tasks yet.' : 'No ideas log found.');
+  } catch (e) {
+    counts.textContent = 'unavailable';
   }
 }
 
@@ -1294,7 +1509,21 @@ function refreshPdirUi() {
   pdirWarn.classList.toggle('show', has);
   autoWrapEl.style.display = has ? 'inline-flex' : 'none';
 }
-pdirInputEl.addEventListener('input', refreshPdirUi);
+pdirInputEl.addEventListener('input', () => {
+  refreshPdirUi();
+  refreshIdeasLog();
+});
+
+let taskFilterTimer = null;
+document.getElementById('task-search').addEventListener('input', (e) => {
+  state.taskSearch = e.target.value.trim();
+  clearTimeout(taskFilterTimer);
+  taskFilterTimer = setTimeout(refreshTaskList, 150);
+});
+document.getElementById('task-status-filter').addEventListener('change', (e) => {
+  state.taskStatus = e.target.value;
+  refreshTaskList();
+});
 
 document.getElementById('use-repo-btn').addEventListener('click', async () => {
   try {
@@ -1373,6 +1602,7 @@ document.getElementById('auto-stop').addEventListener('click', async () => {
 
 async function tick() {
   await refreshTaskList();
+  await refreshIdeasLog();
   await refreshAutonomy();
   // If we just launched a task, auto-select it once it appears in the list.
   if (state.autoSelectAfter) {
@@ -1440,8 +1670,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(dict(_AUTONOMY_STATE))
             return
 
+        if path == "/api/ideas":
+            project_dir = qs.get("project_dir", [""])[0]
+            if not project_dir:
+                with _AUTONOMY_LOCK:
+                    project_dir = _AUTONOMY_STATE.get("project_dir") or ""
+            self._send_json(get_ideas_log(project_dir=project_dir))
+            return
+
         if path == "/api/tasks":
-            self._send_json(list_tasks())
+            status = qs.get("status", [""])[0]
+            q = qs.get("q", [""])[0]
+            self._send_json(list_tasks(status=status, q=q))
             return
 
         if path.startswith("/api/task/"):
