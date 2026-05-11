@@ -222,7 +222,7 @@ def _read_ideas_queue(project_dir: str) -> list[str]:
         return []
     out = []
     for line in p.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
+        s = line.strip().lstrip("\ufeff")
         if s.startswith("- [ ] "):
             out.append(s[len("- [ ] "):].strip())
     return out
@@ -238,7 +238,7 @@ def _mark_idea_attempted(project_dir: str, task_text: str,
     lines = p.read_text(encoding="utf-8").splitlines()
     target = "- [ ] " + task_text.strip()
     for i, line in enumerate(lines):
-        if line.strip() == target:
+        if line.strip().lstrip("\ufeff") == target:
             lines[i] = f"- [x] [{outcome}] {task_text.strip()}"
             break
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1730,7 +1730,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False,
                                  "error": "max_iterations and interval_seconds must be integers"})
                 return
-            auto_commit = bool(body.get("auto_commit", True))
+            auto_commit = bool(body.get("auto_commit", False))
             engine = (body.get("engine") or "").strip()
             t = threading.Thread(
                 target=_autonomy_loop,
