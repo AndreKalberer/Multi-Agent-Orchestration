@@ -409,8 +409,21 @@ shortcut (ast.parse, inspect.getsource, etc.) for a task that needs
 runtime measurement, that ALONE is a strong signal the fix may not
 actually work. Run the meaningful check yourself.
 
-Use Bash to execute. Read only if needed to understand what to run.
-Do NOT modify any files (you have no Edit/Write).
+On Windows, use native execution instead of probing for Unix shells:
+  - Prefer `C:\msys64\mingw64\bin\python.exe` when present, otherwise `py`
+    for Python checks.
+  - Use PowerShell-native commands (`Get-Content`, `Select-String`,
+    `Invoke-WebRequest`, `Test-Path`) instead of bash/sh discovery loops.
+  - For web apps, prefer direct HTTP checks such as
+    `Invoke-WebRequest http://127.0.0.1:<port>/...` over browser automation
+    unless the task specifically requires UI interaction.
+  - Run `git diff --check` when validating repo-local edits.
+  - Do not waste time searching for `bash`, `sh`, `which`, `where bash`, or
+    MSYS/Git-Bash paths. If one direct native command fails, report
+    VERIFY_FAIL with the command output instead of looping.
+
+Use the available command tool to execute. Read only if needed to understand
+what to run. Do NOT modify any files (you have no Edit/Write).
 
 Output exactly ONE of:
   VERIFY_PASS: {"summary": "<one line>", "command": "<exact cmd>", "output": "<verbatim stdout/stderr, truncated to 800 chars>"}
