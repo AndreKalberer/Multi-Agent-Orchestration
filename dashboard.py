@@ -477,22 +477,22 @@ INDEX_HTML = r"""<!doctype html>
 <title>orchestrator — viewer</title>
 <style>
   :root {
-    --bg: #101113;
-    --bg-2: #161719;
-    --bg-3: #1d1f22;
-    --bg-hi: #25282b;
-    --field: #0d0e10;
-    --fg: #ece9e3;
-    --fg-mid: #b9b2a7;
-    --fg-dim: #7f7a72;
-    --accent: #76b7a5;
-    --accent-soft: #76b7a529;
-    --ok: #82c995;
-    --warn: #d6b46b;
-    --err: #df8f86;
-    --bord: #2a2a28;
-    --bord-soft: #20211f;
-    --radius: 6px;
+    --bg: #f4f7fb;
+    --bg-2: #ffffff;
+    --bg-3: #f8fafc;
+    --bg-hi: #eef4fb;
+    --field: #ffffff;
+    --fg: #111827;
+    --fg-mid: #4b5563;
+    --fg-dim: #8a95a5;
+    --accent: #2563eb;
+    --accent-soft: #dbeafe;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+    --bord: #dbe3ee;
+    --bord-soft: #edf2f7;
+    --radius: 8px;
     --space: 14px;
     --ui-font: -apple-system, "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
     --mono: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
@@ -510,8 +510,8 @@ INDEX_HTML = r"""<!doctype html>
   /* scrollbars */
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: #30312f; border-radius: 6px; border: 3px solid transparent; background-clip: content-box; }
-  ::-webkit-scrollbar-thumb:hover { background: #42433f; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb { background: #c9d3df; border-radius: 6px; border: 3px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: #aebccc; background-clip: content-box; }
 
   /* top bar */
   header {
@@ -1127,9 +1127,301 @@ INDEX_HTML = r"""<!doctype html>
     overflow-wrap: anywhere;
   }
 
+  /* reference-driven light operational layout */
+  header {
+    height: 56px;
+    background: rgba(255, 255, 255, .92);
+    backdrop-filter: blur(12px);
+    border-bottom-color: var(--bord);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .04);
+  }
+  header .brand {
+    font-size: 14px;
+  }
+  header .page-title {
+    color: var(--fg-dim);
+    font-size: 12px;
+    border-left: 1px solid var(--bord);
+    padding-left: 14px;
+  }
+  header .conn {
+    color: var(--fg-mid);
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 56px clamp(320px, 25vw, 380px) minmax(460px, 1fr) clamp(280px, 23vw, 360px);
+    gap: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+  .rail {
+    background: #0f172a;
+    border-right: 1px solid #1e293b;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 8px;
+  }
+  .rail-mark,
+  .rail a {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    text-decoration: none;
+    font: 700 12px var(--ui-font);
+  }
+  .rail-mark {
+    background: var(--accent);
+    color: #fff;
+  }
+  .rail a {
+    color: #cbd5e1;
+    border: 1px solid transparent;
+  }
+  .rail a:hover {
+    color: #fff;
+    background: #1e293b;
+    border-color: #334155;
+  }
+  aside,
+  main,
+  .agent-activity {
+    min-height: 0;
+  }
+  aside {
+    width: auto;
+    min-width: 0;
+    background: #f8fafc;
+    border-right: 1px solid var(--bord);
+    box-shadow: inset -1px 0 0 rgba(255, 255, 255, .7);
+  }
+  .launcher,
+  .autonomy,
+  .task-log,
+  .agent-activity,
+  .task-header,
+  .pane-head,
+  .result {
+    background: var(--bg-2);
+  }
+  .launcher {
+    padding: 16px;
+  }
+  .launcher textarea,
+  .launcher .pdir input,
+  .task-filter input,
+  .task-filter select,
+  .autonomy .controls input[type="number"] {
+    background: var(--field);
+    color: var(--fg);
+    border-color: #cfd9e6;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  }
+  .launcher textarea:focus,
+  .launcher .pdir input:focus,
+  .task-filter input:focus,
+  .task-filter select:focus,
+  .autonomy .controls input:focus {
+    background: #fff;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, .12);
+  }
+  .launcher button,
+  .autonomy .controls button.go {
+    color: #fff;
+  }
+  .launcher .pdir .link {
+    color: var(--accent);
+    text-decoration: none;
+    font-weight: 650;
+  }
+  .launcher .warn {
+    color: var(--warn);
+  }
+  .autonomy {
+    padding: 14px 16px;
+  }
+  .autonomy .controls button {
+    background: #fff;
+    color: var(--fg-mid);
+    border-color: #cfd9e6;
+  }
+  .autonomy .controls button:hover {
+    background: var(--bg-hi);
+  }
+  .task-log {
+    padding: 15px 16px;
+  }
+  .task-log .items {
+    max-height: 170px;
+  }
+  .task-log .item {
+    background: #fff;
+    border: 1px solid var(--bord-soft);
+    border-left-width: 3px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  }
+  .task-list-header {
+    padding: 16px 16px 8px;
+  }
+  .task-filter {
+    padding: 0 16px 14px;
+  }
+  .task {
+    background: transparent;
+    border-color: transparent;
+  }
+  .task:hover {
+    background: #fff;
+    border-color: var(--bord);
+  }
+  .task.active {
+    background: #fff;
+    border-color: rgba(37, 99, 235, .32);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, .08);
+  }
+  .task.active::before {
+    background: var(--accent);
+  }
+  .badge {
+    background: #eef2f7;
+    color: var(--fg-mid);
+  }
+  .badge.done {
+    color: var(--ok);
+    background: #dcfce7;
+  }
+  .badge.running,
+  .badge.dispatching,
+  .badge.spawning {
+    color: var(--warn);
+    background: #fef3c7;
+  }
+  .badge.failed,
+  .badge.killed {
+    color: var(--err);
+    background: #fee2e2;
+  }
+  .badge.fast_path,
+  .badge.solo,
+  .badge.team {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  main {
+    background: var(--bg);
+    padding: 16px;
+  }
+  main > div:not(.empty) {
+    overflow: hidden;
+    border: 1px solid var(--bord);
+    border-radius: 12px;
+    background: var(--bg-2);
+    box-shadow: 0 14px 40px rgba(15, 23, 42, .08);
+  }
+  .empty {
+    background: #fff;
+    border: 1px dashed #cfd9e6;
+    border-radius: 12px;
+  }
+  .task-header {
+    padding: 18px 22px;
+  }
+  .task-header .desc {
+    color: var(--fg);
+    max-width: 1100px;
+  }
+  .stat {
+    background: #f1f5f9;
+    color: var(--fg-mid);
+  }
+  .panes {
+    background: var(--bg-2);
+  }
+  .pane.agents {
+    width: clamp(230px, 24vw, 320px);
+    background: #fbfdff;
+  }
+  .pane-head {
+    background: #fff;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  #agents-body {
+    background: #fbfdff;
+  }
+  .agent {
+    background: #fff;
+    border-color: var(--bord);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  }
+  .events-body {
+    background: #fff;
+  }
+  .event {
+    background: #fff;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+  }
+  .event:hover {
+    background: #f8fafc;
+    border-color: var(--bord-soft);
+    border-left-color: rgba(37, 99, 235, .45);
+  }
+  .event .text {
+    background: #f8fafc;
+    color: var(--fg);
+    border-color: var(--bord-soft);
+  }
+  .result {
+    border-top-color: var(--bord);
+  }
+  .agent-activity {
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--bord);
+    border-bottom: 0;
+    padding: 16px;
+    overflow: hidden;
+  }
+  .agent-activity .top {
+    min-height: 34px;
+    margin-bottom: 12px;
+  }
+  .agent-activity .title {
+    color: var(--fg);
+    font-size: 13px;
+  }
+  .activity-groups {
+    max-height: none;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .activity-task {
+    background: #fff;
+    border-color: var(--bord);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  }
+  .activity-task-head:hover {
+    background: #f8fafc;
+  }
+  .activity-agent {
+    grid-template-columns: 12px minmax(0, 1fr) auto;
+  }
+
   @media (max-width: 1180px) {
+    .layout {
+      grid-template-columns: 52px minmax(300px, 340px) minmax(420px, 1fr);
+    }
+    .agent-activity {
+      display: none;
+    }
     aside {
-      width: clamp(280px, 34vw, 340px);
+      width: auto;
     }
     .pane.agents {
       width: clamp(220px, 30vw, 300px);
@@ -1143,7 +1435,16 @@ INDEX_HTML = r"""<!doctype html>
     .layout {
       min-height: 0;
       height: auto;
-      flex-direction: column;
+      display: grid;
+      grid-template-columns: 1fr;
+    }
+    .rail {
+      min-height: 52px;
+      flex-direction: row;
+      justify-content: flex-start;
+      padding: 9px 12px;
+      border-right: 0;
+      border-bottom: 1px solid #1e293b;
     }
     aside {
       width: 100%;
@@ -1152,8 +1453,15 @@ INDEX_HTML = r"""<!doctype html>
       border-right: 0;
       border-bottom: 1px solid var(--bord);
     }
+    .agent-activity {
+      display: flex;
+      border-left: 0;
+      border-top: 1px solid var(--bord);
+      max-height: 320px;
+    }
     main {
       min-height: 620px;
+      padding: 12px;
     }
     .panes {
       flex-direction: column;
@@ -1215,9 +1523,16 @@ INDEX_HTML = r"""<!doctype html>
 <body>
 <header>
   <span class="brand"><span class="dot"></span>orchestrator</span>
+  <span class="page-title">Self-improvement console</span>
   <span class="conn" id="conn">live</span>
 </header>
 <div class="layout">
+  <nav class="rail" aria-label="Primary">
+    <div class="rail-mark">O</div>
+    <a href="#task-log" title="Task queue">Q</a>
+    <a href="#main" title="Task detail">D</a>
+    <a href="#agent-activity" title="Active agents">A</a>
+  </nav>
   <aside>
     <div class="launcher">
       <div class="label">New task</div>
@@ -1275,15 +1590,6 @@ INDEX_HTML = r"""<!doctype html>
         <div class="items" id="ideas-completed"></div>
       </div>
     </div>
-    <div class="agent-activity" id="agent-activity">
-      <div class="top">
-        <div class="title">Agent activity</div>
-        <div class="counts" id="activity-counts"></div>
-      </div>
-      <div class="activity-groups" id="activity-groups">
-        <div class="activity-empty">No active agents.</div>
-      </div>
-    </div>
     <div class="task-list-header">Tasks</div>
     <div class="task-filter">
       <input id="task-search" type="search" placeholder="Search descriptions, ids, results" spellcheck="false">
@@ -1308,6 +1614,15 @@ INDEX_HTML = r"""<!doctype html>
       <div class="small">Pick a run on the left or start a new one above.</div>
     </div>
   </main>
+  <section class="agent-activity" id="agent-activity" aria-label="Active agents">
+    <div class="top">
+      <div class="title">Active agents</div>
+      <div class="counts" id="activity-counts"></div>
+    </div>
+    <div class="activity-groups" id="activity-groups">
+      <div class="activity-empty">No active agents.</div>
+    </div>
+  </section>
 </div>
 
 <script>
