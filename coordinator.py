@@ -665,6 +665,26 @@ class Coordinator:
 
     # ============================================================
     # Verifier — runs once after the worker(s) on project_dir tasks.
+    @staticmethod
+    def build_verifier_prompt(original_task: str, worker_result: str) -> str:
+        return (
+            "A worker agent just attempted this task. You are the VERIFIER. "
+            "Run a real runtime check and report PASS or FAIL.\n\n"
+            "=== ORIGINAL TASK ===\n"
+            f"{original_task}\n\n"
+            "=== WORKER'S TASK_COMPLETE SUMMARY ===\n"
+            f"{worker_result[:3000]}\n\n"
+            "Now verify per the protocol. On Windows, use native commands: "
+            "prefer C:\\msys64\\mingw64\\bin\\python.exe or py for Python, "
+            "PowerShell-native commands, direct HTTP checks, and git diff "
+            "--check. Do not run literal bash -lc, explore for bash/sh "
+            "paths, or loop over shell discovery; if a direct native check "
+            "fails, emit VERIFY_FAIL with its output. Output exactly ONE of "
+            "VERIFY_PASS: {...} or "
+            "VERIFY_FAIL: {...} as specified."
+        )
+
+
     # Read-only; spawns a separate `verifier` agent that must run a
     # real runtime check (not ast.parse) and emit VERIFY_PASS or
     # VERIFY_FAIL. The verdict is folded into the final result.
@@ -698,22 +718,7 @@ class Coordinator:
                             worker_result: str,
                             workdir_override: Optional[Path] = None,
                             verifier_context: str = "task") -> str:
-        prompt = (
-            "A worker agent just attempted this task. You are the VERIFIER. "
-            "Run a real runtime check and report PASS or FAIL.\n\n"
-            "=== ORIGINAL TASK ===\n"
-            f"{original_task}\n\n"
-            "=== WORKER'S TASK_COMPLETE SUMMARY ===\n"
-            f"{worker_result[:3000]}\n\n"
-            "Now verify per the protocol. On Windows, use native commands: "
-            "prefer C:\\msys64\\mingw64\\bin\\python.exe or py for Python, "
-            "PowerShell-native commands, direct HTTP checks, and git diff "
-            "--check. Do not run literal bash -lc, explore for bash/sh "
-            "paths, or loop over shell discovery; if a direct native check "
-            "fails, emit VERIFY_FAIL with its output. Output exactly ONE of "
-            "VERIFY_PASS: {...} or "
-            "VERIFY_FAIL: {...} as specified."
-        )
+        prompt = self.build_verifier_prompt(original_task, worker_result)
         log_event("verifier_started", task_id=self._task_id,
                   payload={"task_preview": original_task[:200],
                            "context": verifier_context,
