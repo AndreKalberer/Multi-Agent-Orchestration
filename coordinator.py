@@ -708,9 +708,10 @@ class Coordinator:
             "Now verify per the protocol. On Windows, use native commands: "
             "prefer C:\\msys64\\mingw64\\bin\\python.exe or py for Python, "
             "PowerShell-native commands, direct HTTP checks, and git diff "
-            "--check. Do not explore for bash/sh paths or loop over shell "
-            "discovery; if a direct native check fails, emit VERIFY_FAIL "
-            "with its output. Output exactly ONE of VERIFY_PASS: {...} or "
+            "--check. Do not run literal bash -lc, explore for bash/sh "
+            "paths, or loop over shell discovery; if a direct native check "
+            "fails, emit VERIFY_FAIL with its output. Output exactly ONE of "
+            "VERIFY_PASS: {...} or "
             "VERIFY_FAIL: {...} as specified."
         )
         log_event("verifier_started", task_id=self._task_id,

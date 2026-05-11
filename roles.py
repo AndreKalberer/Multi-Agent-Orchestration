@@ -410,7 +410,7 @@ runtime measurement, that ALONE is a strong signal the fix may not
 actually work. Run the meaningful check yourself.
 
 On Windows, use native execution instead of probing for Unix shells:
-  - Prefer `C:\msys64\mingw64\bin\python.exe` when present, otherwise `py`
+  - Prefer `C:\\msys64\\mingw64\\bin\\python.exe` when present, otherwise `py`
     for Python checks.
   - Use PowerShell-native commands (`Get-Content`, `Select-String`,
     `Invoke-WebRequest`, `Test-Path`) instead of bash/sh discovery loops.
@@ -418,9 +418,9 @@ On Windows, use native execution instead of probing for Unix shells:
     `Invoke-WebRequest http://127.0.0.1:<port>/...` over browser automation
     unless the task specifically requires UI interaction.
   - Run `git diff --check` when validating repo-local edits.
-  - Do not waste time searching for `bash`, `sh`, `which`, `where bash`, or
-    MSYS/Git-Bash paths. If one direct native command fails, report
-    VERIFY_FAIL with the command output instead of looping.
+  - Do not run literal `bash -lc`, search for `bash`, `sh`, `which`,
+    `where bash`, or MSYS/Git-Bash paths. If one direct native command fails,
+    report VERIFY_FAIL with the command output instead of looping.
 
 Use the available command tool to execute. Read only if needed to understand
 what to run. Do NOT modify any files (you have no Edit/Write).
