@@ -54,7 +54,8 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
 
     def test_successful_merge_removes_worktrees_and_branches(self):
         coord = self._coordinator()
-        with patch("coordinator.log_event", self._log_event):
+        with patch("coordinator.log_event", self._log_event), \
+             patch("worktrees.log_event", self._log_event):
             wt_a = coord._create_specialist_worktree("coder-a")
             wt_b = coord._create_specialist_worktree("coder-b")
             (wt_a / "alpha.txt").write_text("alpha\n", encoding="utf-8")
@@ -95,7 +96,8 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
 
     def test_cleanup_failure_logs_event_and_leaves_remaining_worktrees(self):
         coord = self._coordinator()
-        with patch("coordinator.log_event", self._log_event):
+        with patch("coordinator.log_event", self._log_event), \
+             patch("worktrees.log_event", self._log_event):
             wt_b = coord._create_specialist_worktree("coder-b")
             result = coord._cleanup_merged_specialist_worktrees([
                 {
@@ -122,7 +124,8 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
 
     def test_missing_branch_is_detected_before_removing_worktree(self):
         coord = self._coordinator()
-        with patch("coordinator.log_event", self._log_event):
+        with patch("coordinator.log_event", self._log_event), \
+             patch("worktrees.log_event", self._log_event):
             wt_a = coord._create_specialist_worktree("coder-a")
             result = coord._cleanup_merged_specialist_worktrees([
                 {
@@ -175,6 +178,7 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             patch("coordinator.create_task", return_value="task_run_task"),
             patch("coordinator.update_task", lambda *args, **kwargs: None),
             patch("coordinator.log_event", self._log_event),
+            patch("worktrees.log_event", self._log_event),
             patch.object(coord, "_run_dispatcher", fake_dispatcher),
             patch.object(coord, "_run_team", fake_team),
             patch.object(coord, "_run_verifier", fake_verifier),
@@ -201,6 +205,7 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             patch("coordinator.create_task", return_value="task_run_task"),
             patch("coordinator.update_task", lambda *args, **kwargs: None),
             patch("coordinator.log_event", self._log_event),
+            patch("worktrees.log_event", self._log_event),
             patch.object(coord, "_run_dispatcher", fake_dispatcher),
             patch.object(coord, "_monitor_loop", side_effect=asyncio.CancelledError),
         ):

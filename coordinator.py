@@ -26,10 +26,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+import worktrees
 
 from store import (
     init_db, create_task, update_task, get_task, get_agent,
@@ -893,421 +894,38 @@ class Coordinator:
         return f"[Auto-committed as {sha}; no regression tests found]"
 
     # ============================================================
-    # Worktree helpers — create isolated git worktrees per specialist
+    # Worktree helpers — thin wrappers over `worktrees` module.
+    # Full implementations live in worktrees.py; the wrappers exist so
+    # external callers and tests can keep using the Coordinator method
+    # surface without knowing about the split.
     # ============================================================
-    def _merge_specialist_worktrees(self, verdicts: dict) -> dict:
-        """Merge each passing specialist branch into project_dir.
-
-        `verdicts` is keyed by specialist agent id. Values may be strings
-        ("PASS"/"FAIL") or dicts containing verdict/status plus optional
-        agent_id, workdir, and branch fields. Branches are merged in dict
-        order. A conflicting merge is aborted and recorded before moving on.
-        """
-        summary = {"merged": [], "skipped": [], "conflicts": [], "failed": [],
-                   "cleanup": {"removed": [], "failed": None}}
-        if self.config.project_dir is None:
-            summary["failed"].append({"reason": "project_dir not configured"})
-            return summary
-
-        project_dir = str(self.config.project_dir)
-        for specialist_key, verdict in verdicts.items():
-            agent_id = specialist_key
-            workdir = None
-            branch = None
-            verdict_text = verdict
-            if isinstance(verdict, dict):
-                agent_id = (verdict.get("agent_id")
-                            or verdict.get("child_agent_id")
-                            or verdict.get("specialist_id")
-                            or specialist_key)
-                workdir = verdict.get("workdir") or verdict.get("path")
-                branch = verdict.get("branch")
-                verdict_text = (verdict.get("verdict")
-                                or verdict.get("status")
-                                or verdict.get("result")
-                                or verdict.get("outcome")
-                                or verdict)
-
-            if not self._specialist_verdict_passed(verdict):
-                item = {"specialist": specialist_key,
-                        "agent_id": agent_id,
-                        "verdict": str(verdict_text)[:120]}
-                summary["skipped"].append(item)
-                log_event("specialist_merge_skipped", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=item)
-                continue
-
-            agent_row = get_agent(agent_id) if isinstance(agent_id, str) else None
-            if workdir is None and agent_row:
-                workdir = agent_row.get("workdir")
-            if not workdir:
-                item = {"specialist": specialist_key, "agent_id": agent_id,
-                        "reason": "missing specialist workdir"}
-                summary["failed"].append(item)
-                log_event("specialist_merge_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=item)
-                continue
-
-            workdir_path = Path(workdir)
-            if not workdir_path.is_dir():
-                item = {"specialist": specialist_key, "agent_id": agent_id,
-                        "workdir": str(workdir_path),
-                        "reason": "specialist workdir does not exist"}
-                summary["failed"].append(item)
-                log_event("specialist_merge_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=item)
-                continue
-
-            if branch is None:
-                branch_proc = subprocess.run(
-                    ["git", "-C", str(workdir_path), "rev-parse",
-                     "--abbrev-ref", "HEAD"],
-                    capture_output=True, text=True, timeout=10,
-                )
-                if branch_proc.returncode != 0:
-                    item = {"specialist": specialist_key, "agent_id": agent_id,
-                            "workdir": str(workdir_path),
-                            "reason": "could not resolve specialist branch",
-                            "stderr": (branch_proc.stderr or "")[:500]}
-                    summary["failed"].append(item)
-                    log_event("specialist_merge_failed", task_id=self._task_id,
-                              agent_id=agent_id if isinstance(agent_id, str) else None,
-                              payload=item)
-                    continue
-                branch = (branch_proc.stdout or "").strip()
-
-            finalized = self._commit_specialist_worktree(
-                workdir_path, str(agent_id), str(specialist_key))
-            if finalized.get("failed"):
-                item = {"specialist": specialist_key, "agent_id": agent_id,
-                        "branch": branch, **finalized}
-                summary["failed"].append(item)
-                log_event("specialist_merge_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=item)
-                continue
-
-            merge = subprocess.run(
-                ["git", "-C", project_dir, "merge", "--no-ff", branch,
-                 "-m", f"[orchestrator merge] specialist {agent_id}"],
-                capture_output=True, text=True, timeout=60,
-            )
-            if merge.returncode == 0:
-                item = {"specialist": specialist_key, "agent_id": agent_id,
-                        "branch": branch,
-                        "workdir": str(workdir_path),
-                        "stdout": (merge.stdout or "")[:800],
-                        "specialist_commit": finalized.get("commit")}
-                summary["merged"].append(item)
-                log_event("specialist_merge_success", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=item)
-                continue
-
-            conflict_files = subprocess.run(
-                ["git", "-C", project_dir, "diff", "--name-only",
-                 "--diff-filter=U"],
-                capture_output=True, text=True, timeout=10,
-            )
-            status = subprocess.run(
-                ["git", "-C", project_dir, "status", "--porcelain"],
-                capture_output=True, text=True, timeout=10,
-            )
-            abort = subprocess.run(
-                ["git", "-C", project_dir, "merge", "--abort"],
-                capture_output=True, text=True, timeout=20,
-            )
-            item = {
-                "specialist": specialist_key,
-                "agent_id": agent_id,
-                "branch": branch,
-                "conflict_files": [
-                    line for line in (conflict_files.stdout or "").splitlines()
-                    if line.strip()
-                ],
-                "status": (status.stdout or "")[:1000],
-                "stderr": (merge.stderr or "")[:1000],
-                "stdout": (merge.stdout or "")[:1000],
-                "abort_returncode": abort.returncode,
-                "abort_stderr": (abort.stderr or "")[:500],
-            }
-            summary["conflicts"].append(item)
-            log_event("specialist_merge_conflict", task_id=self._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=item)
-
-        if summary["merged"]:
-            summary["cleanup"] = self._cleanup_merged_specialist_worktrees(
-                summary["merged"])
-        return summary
-
-    def _cleanup_merged_specialist_worktrees(self, merged: list[dict]) -> dict:
-        """Remove merged specialist worktrees and delete their branches.
-
-        Cleanup preflights every target before removing anything, then stops at
-        the first command failure so remaining worktrees stay available for
-        human inspection.
-        """
-        result = {"removed": [], "failed": None}
-        if self.config.project_dir is None:
-            result["failed"] = {"reason": "project_dir not configured"}
-            log_event("team_cleanup_failed", task_id=self._task_id,
-                      payload=result["failed"])
-            return result
-
-        project_dir = str(self.config.project_dir)
-        targets = []
-        worktree_list = subprocess.run(
-            ["git", "-C", project_dir, "worktree", "list", "--porcelain"],
-            capture_output=True, text=True, timeout=30,
-        )
-        if worktree_list.returncode != 0:
-            failure = {"reason": "could not list git worktrees",
-                       "command": "git worktree list",
-                       "returncode": worktree_list.returncode,
-                       "stdout": (worktree_list.stdout or "")[:500],
-                       "stderr": (worktree_list.stderr or "")[:500]}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=self._task_id,
-                      payload=failure)
-            return result
-
-        registered_worktrees = set()
-        for line in (worktree_list.stdout or "").splitlines():
-            if line.startswith("worktree "):
-                try:
-                    registered_worktrees.add(str(Path(line[9:]).resolve()))
-                except OSError:
-                    registered_worktrees.add(line[9:])
-
-        for item in merged:
-            workdir = item.get("workdir")
-            branch = item.get("branch")
-            agent_id = item.get("agent_id")
-            if not workdir or not branch:
-                failure = {"specialist": item.get("specialist"),
-                           "agent_id": agent_id,
-                           "workdir": workdir,
-                           "branch": branch,
-                           "reason": "missing cleanup target"}
-                result["failed"] = failure
-                log_event("team_cleanup_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=failure)
-                return result
-
-            workdir_path = Path(str(workdir))
-            try:
-                resolved_workdir = str(workdir_path.resolve())
-            except OSError:
-                resolved_workdir = str(workdir_path)
-            if resolved_workdir not in registered_worktrees:
-                failure = {"specialist": item.get("specialist"),
-                           "agent_id": agent_id,
-                           "workdir": str(workdir),
-                           "branch": str(branch),
-                           "reason": "worktree is not registered"}
-                result["failed"] = failure
-                log_event("team_cleanup_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=failure)
-                return result
-
-            branch_ref = f"refs/heads/{branch}"
-            branch_check = subprocess.run(
-                ["git", "-C", project_dir, "show-ref", "--verify", "--quiet",
-                 branch_ref],
-                capture_output=True, text=True, timeout=30,
-            )
-            if branch_check.returncode != 0:
-                failure = {"specialist": item.get("specialist"),
-                           "agent_id": agent_id,
-                           "workdir": str(workdir),
-                           "branch": str(branch),
-                           "reason": "branch is not present",
-                           "command": "git show-ref --verify",
-                           "returncode": branch_check.returncode}
-                result["failed"] = failure
-                log_event("team_cleanup_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=failure)
-                return result
-
-            targets.append((item, workdir, branch, agent_id))
-
-        for item, workdir, branch, agent_id in targets:
-            remove = subprocess.run(
-                ["git", "-C", project_dir, "worktree", "remove", str(workdir)],
-                capture_output=True, text=True, timeout=30,
-            )
-            if remove.returncode != 0:
-                failure = {"specialist": item.get("specialist"),
-                           "agent_id": agent_id,
-                           "workdir": str(workdir),
-                           "branch": str(branch),
-                           "command": "git worktree remove",
-                           "returncode": remove.returncode,
-                           "stdout": (remove.stdout or "")[:500],
-                           "stderr": (remove.stderr or "")[:500]}
-                result["failed"] = failure
-                log_event("team_cleanup_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=failure)
-                return result
-
-            delete = subprocess.run(
-                ["git", "-C", project_dir, "branch", "-D", str(branch)],
-                capture_output=True, text=True, timeout=30,
-            )
-            if delete.returncode != 0:
-                failure = {"specialist": item.get("specialist"),
-                           "agent_id": agent_id,
-                           "workdir": str(workdir),
-                           "branch": str(branch),
-                           "command": "git branch -D",
-                           "returncode": delete.returncode,
-                           "stdout": (delete.stdout or "")[:500],
-                           "stderr": (delete.stderr or "")[:500]}
-                result["failed"] = failure
-                log_event("team_cleanup_failed", task_id=self._task_id,
-                          agent_id=agent_id if isinstance(agent_id, str) else None,
-                          payload=failure)
-                return result
-
-            result["removed"].append({
-                "specialist": item.get("specialist"),
-                "agent_id": agent_id,
-                "workdir": str(workdir),
-                "branch": str(branch),
-            })
-
-        return result
-
     def _specialist_verdict_passed(self, verdict) -> bool:
-        if isinstance(verdict, bool):
-            return verdict
-        if isinstance(verdict, str):
-            normalized = verdict.strip().upper()
-            return normalized.startswith("PASS") or normalized.startswith("VERIFY_PASS")
-        if isinstance(verdict, dict):
-            for key in ("passed", "pass", "ok"):
-                if isinstance(verdict.get(key), bool):
-                    return bool(verdict[key])
-            for key in ("verdict", "status", "result", "outcome"):
-                value = verdict.get(key)
-                if isinstance(value, str):
-                    normalized = value.strip().upper()
-                    return (normalized.startswith("PASS")
-                            or normalized.startswith("VERIFY_PASS"))
-        return False
+        return worktrees.specialist_verdict_passed(verdict)
 
     def _commit_specialist_worktree(
         self, workdir: Path, agent_id: str, specialist_key: str,
     ) -> dict:
-        status = subprocess.run(
-            ["git", "-C", str(workdir), "status", "--porcelain"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if status.returncode != 0:
-            return {"failed": True,
-                    "reason": "could not inspect specialist worktree status",
-                    "stderr": (status.stderr or "")[:500]}
-        if not (status.stdout or "").strip():
-            head = subprocess.run(
-                ["git", "-C", str(workdir), "rev-parse", "--short", "HEAD"],
-                capture_output=True, text=True, timeout=10,
-            )
-            return {"changed": False,
-                    "commit": (head.stdout or "").strip() or None}
-
-        subprocess.run(
-            ["git", "-C", str(workdir), "add", "-A"],
-            capture_output=True, text=True, timeout=20,
-        )
-        commit_msg = (
-            f"[orchestrator specialist] {agent_id}\n\n"
-            f"Specialist: {specialist_key}\n"
-            "Committed by coordinator before merging specialist worktree."
-        )
-        commit = subprocess.run(
-            ["git", "-C", str(workdir), "commit", "-m", commit_msg],
-            capture_output=True, text=True, timeout=30,
-        )
-        if commit.returncode != 0:
-            return {"failed": True,
-                    "reason": "could not commit specialist worktree changes",
-                    "stdout": (commit.stdout or "")[:500],
-                    "stderr": (commit.stderr or "")[:500]}
-        head = subprocess.run(
-            ["git", "-C", str(workdir), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return {"changed": True, "commit": (head.stdout or "").strip() or None}
+        return worktrees.commit_specialist_worktree(
+            workdir, agent_id, specialist_key)
 
     def _create_specialist_worktree(self, specialist_id: str) -> Path:
-        """Create a git worktree at worktree_root/specialist_id on a new branch.
-
-        The branch is named auto/<task_id>/<specialist_id> so every specialist
-        gets a stable, collision-free branch derived from the current run.
-        Requires project_dir to be a git repository.
-        """
-        assert self.config.worktree_root is not None
-        path = self.config.worktree_root / specialist_id
-        branch = f"auto/{self._task_id}/{specialist_id}"
-        result = subprocess.run(
-            ["git", "worktree", "add", str(path), "-b", branch, "HEAD"],
-            cwd=str(self.config.project_dir),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"git worktree add failed for {specialist_id}: "
-                f"{result.stderr.strip()}"
-            )
-        log_event("worktree_created", task_id=self._task_id,
-                  payload={"specialist_id": specialist_id,
-                           "path": str(path),
-                           "branch": branch})
-        return path
+        return worktrees.create_specialist_worktree(self, specialist_id)
 
     def _maybe_make_specialist_worktree(
         self, parent_agent: Agent, child_role: str,
     ) -> Optional[Path]:
-        """If the parent agent is a TEAM lead AND project_dir + worktree_root
-        are both set, create a per-specialist git worktree and return its
-        path so the spawned child runs in its own isolated copy.
+        return worktrees.maybe_make_specialist_worktree(
+            self, parent_agent, child_role)
 
-        Returns None to mean 'use the default workdir resolution' (the
-        existing behavior — child gets project_dir or workspace_root).
+    def _merge_specialist_worktrees(self, verdicts: dict) -> dict:
+        return worktrees.merge_specialist_worktrees(self, verdicts)
 
-        If worktree_root is missing or the parent is not a lead, returns
-        None to preserve the default behavior. If git worktree creation
-        fails after TEAM isolation was requested, logs and raises so TEAM
-        self-improvement fails closed instead of writing into shared
-        project_dir.
-        """
-        if self.config.project_dir is None:
-            return None
-        if self.config.worktree_root is None:
-            return None
-        if not self._is_lead(parent_agent.role):
-            return None
-        # specialist_id needs to be unique per spawn within the task.
-        # Use a short uuid suffix; branch name = auto/<task>/<specialist_id>.
-        sid = f"{child_role}-{uuid.uuid4().hex[:6]}"
-        try:
-            self.config.worktree_root.mkdir(parents=True, exist_ok=True)
-            return self._create_specialist_worktree(sid)
-        except Exception as e:
-            log_event("worktree_create_failed", task_id=self._task_id,
-                      agent_id=parent_agent.agent_id,
-                      payload={"role": child_role, "err": str(e)[:300]})
-            raise
+    def _cleanup_merged_specialist_worktrees(self, merged: list[dict]) -> dict:
+        return worktrees.cleanup_merged_specialist_worktrees(self, merged)
 
+    # The actual worktree helpers used to live below this point — they've
+    # been moved into worktrees.py to keep this file focused on the
+    # coordinator's run lifecycle.
     # ============================================================
     # Monitor loop — runs in parallel with execution
     # ============================================================
