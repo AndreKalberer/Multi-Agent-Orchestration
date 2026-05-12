@@ -2,7 +2,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import dashboard_runtime
 from dashboard import SCOUT_PROMPT, launch_run
 
 
@@ -27,6 +29,24 @@ class TestDashboardLaunchSafety(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["blocking"])
         self.assertEqual(result["kind"], "dirty")
+
+    def test_launch_run_returns_unique_launch_ids_and_logs(self):
+        class DummyPopen:
+            _next_pid = 100
+
+            def __init__(self, *args, **kwargs):
+                self.pid = DummyPopen._next_pid
+                DummyPopen._next_pid += 1
+
+        dashboard_runtime._LAUNCH_TIMES.clear()
+        with patch("dashboard_runtime.subprocess.Popen", DummyPopen):
+            first = launch_run("first")
+            second = launch_run("second")
+
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["ok"])
+        self.assertNotEqual(first["launch_id"], second["launch_id"])
+        self.assertNotEqual(first["stderr_log"], second["stderr_log"])
 
 
 if __name__ == "__main__":

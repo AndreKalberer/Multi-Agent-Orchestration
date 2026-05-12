@@ -68,6 +68,10 @@ Optional env vars:
 TOKEN_BUDGET=1000000 AGENT_SLOTS=15 MAX_DEPTH=4 python run.py "..."
 ```
 
+For `PROJECT_DIR` runs, the CLI and dashboard refuse dirty git working
+trees by default because agents get write/exec access. Commit or stash
+first, or set `ORCHESTRATOR_FORCE_DIRTY=1` / use the dashboard override.
+
 To inspect and launch runs from the local dashboard:
 
 ```bash

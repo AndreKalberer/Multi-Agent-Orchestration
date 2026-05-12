@@ -21,6 +21,7 @@ each run is decided per-task by the dispatcher.
 """
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -93,6 +94,7 @@ class Coordinator:
     _dynamic_roles: dict = field(default_factory=dict)
     _advisories: _AdvisoryQueue = field(default_factory=_AdvisoryQueue)
     _hard_stop_reason: Optional[str] = None
+    _accounted_tokens: dict[str, int] = field(default_factory=dict)
 
     # ============================================================
     # Top-level entrypoint
@@ -115,7 +117,9 @@ class Coordinator:
         log_event("task_started", task_id=self._task_id,
                   payload={"description": description,
                            "project_dir": str(self.config.project_dir)
-                                          if self.config.project_dir else None})
+                                          if self.config.project_dir else None,
+                           "launch_id": os.environ.get(
+                               "ORCHESTRATOR_LAUNCH_ID", "") or None})
 
         # Step 1: dispatch
         decision_kind, decision_data = await self._run_dispatcher(description)
@@ -247,6 +251,9 @@ class Coordinator:
                           agent_id=agent_id,
                           payload={"text": msg.content[:500]})
 
+        if decided:
+            await self._finish_accepted_agent(agent)
+
         # Fallback: dispatcher produced text but forgot the protocol marker.
         # Common when it gets distracted by tool use. Don't lose the work —
         # treat the raw output as a FAST_PATH answer.
@@ -257,10 +264,7 @@ class Coordinator:
                       payload={"output_preview": agent.full_output[:300]})
 
         # Account for dispatcher tokens
-        update_agent(agent_id, tokens_used=agent.tokens_used)
-        task = get_task(self._task_id)
-        update_task(self._task_id,
-                    tokens_used=task["tokens_used"] + agent.tokens_used)
+        self._account_agent_tokens(agent)
         return decision
 
     # ============================================================
@@ -399,7 +403,14 @@ class Coordinator:
             dynamic_roles=self._dynamic_roles,
             resume_session_id=resume_session_id,
         )
-        await agent.start()
+        try:
+            await agent.start()
+        except Exception as e:
+            update_agent(agent_id, status="failed", finished_at=time.time())
+            log_event("agent_start_failed", task_id=self._task_id,
+                      agent_id=agent_id,
+                      payload={"role": role, "error": str(e)[:500]})
+            return None
         self._active_agents[agent_id] = agent
         return agent_id
 
@@ -427,6 +438,7 @@ class Coordinator:
         # runaway loops we observed (agent re-reading after every edit).
         tool_call_count = 0
         TOOL_CALL_HARD_CAP = 60
+        accepted_terminal = False
 
         async for msg in agent.stream():
             if self._hard_stop_reason:
@@ -524,10 +536,12 @@ class Coordinator:
                           agent_id=agent_id, payload=msg.data)
                 final = (f"[escalation requested: {msg.data.get('reason','')}] "
                          f"\n\nPartial output:\n{agent.full_output}")
+                accepted_terminal = True
                 break
 
             elif msg.kind == "complete":
                 final = msg.content
+                accepted_terminal = True
                 break
 
             elif msg.kind == "complexity":
@@ -562,10 +576,10 @@ class Coordinator:
                 log_event("error", task_id=self._task_id, agent_id=agent_id,
                           payload={"text": msg.content[:1000]})
 
-        update_agent(agent_id, tokens_used=agent.tokens_used)
-        task = get_task(self._task_id)
-        update_task(self._task_id,
-                    tokens_used=task["tokens_used"] + agent.tokens_used)
+        if accepted_terminal:
+            await self._finish_accepted_agent(agent)
+
+        self._account_agent_tokens(agent)
 
         if (not _is_synthesis_round
                 and spawn_results
@@ -735,6 +749,7 @@ class Coordinator:
             return "[Verifier could not be spawned (budget?). No independent verification.]"
         agent = self._active_agents[verifier_id]
         verdict_line = ""
+        accepted_terminal = False
         async for msg in agent.stream():
             self._render_message(agent, msg)
             if msg.kind == "verify_pass":
@@ -743,6 +758,7 @@ class Coordinator:
                                 f"  output: {msg.data.get('output','')[:400]}")
                 log_event("verifier_pass", task_id=self._task_id,
                           agent_id=verifier_id, payload=msg.data)
+                accepted_terminal = True
                 break
             elif msg.kind == "verify_fail":
                 verdict_line = (f"[Verifier: FAIL] {msg.data.get('summary','')}\n"
@@ -751,16 +767,16 @@ class Coordinator:
                                 f"  output: {msg.data.get('output','')[:400]}")
                 log_event("verifier_fail", task_id=self._task_id,
                           agent_id=verifier_id, payload=msg.data)
+                accepted_terminal = True
                 break
             elif msg.kind == "tool_use":
                 log_event("tool_use", task_id=self._task_id,
                           agent_id=verifier_id,
                           payload={"name": msg.data.get("name"),
                                    "input": msg.data.get("input", {})})
-        update_agent(verifier_id, tokens_used=agent.tokens_used)
-        task = get_task(self._task_id)
-        update_task(self._task_id,
-                    tokens_used=task["tokens_used"] + agent.tokens_used)
+        if accepted_terminal:
+            await self._finish_accepted_agent(agent)
+        self._account_agent_tokens(agent)
         if not verdict_line:
             verdict_line = ("[Verifier: NO VERDICT] verifier exited without "
                             "emitting VERIFY_PASS or VERIFY_FAIL")
@@ -1323,14 +1339,17 @@ class Coordinator:
                     continue
 
                 m_agent = self._active_agents[monitor_id]
+                accepted_terminal = False
                 async for msg in m_agent.stream():
                     if msg.kind == "monitor_healthy":
                         log_event("monitor_healthy",
                                   task_id=self._task_id,
                                   agent_id=monitor_id,
                                   payload={"summary": msg.content[:300]})
+                        accepted_terminal = True
                         break
                     elif msg.kind == "monitor_advisory":
+                        accepted_terminal = True
                         self._advisories.queue(msg.data)
                         log_event("monitor_advisory",
                                   task_id=self._task_id,
@@ -1341,6 +1360,7 @@ class Coordinator:
                               f"{msg.data.get('recommendation','')}")
                         break
                     elif msg.kind == "monitor_hard_stop":
+                        accepted_terminal = True
                         # Only honor HARD_STOP if at least N advisories
                         # have been issued first (tiered).
                         threshold = self.config.monitor_advisory_threshold
@@ -1356,6 +1376,7 @@ class Coordinator:
                                       payload=msg.data)
                             print(f"[monitor] HARD_STOP: "
                                   f"{self._hard_stop_reason}")
+                            await self._finish_accepted_agent(m_agent)
                             return
                         else:
                             # Downgrade to advisory — the monitor jumped
@@ -1371,7 +1392,9 @@ class Coordinator:
                             })
                         break
 
-                update_agent(monitor_id, tokens_used=m_agent.tokens_used)
+                if accepted_terminal:
+                    await self._finish_accepted_agent(m_agent)
+                self._account_agent_tokens(m_agent)
 
                 await asyncio.sleep(self.config.monitor_interval)
             except asyncio.CancelledError:
@@ -1414,6 +1437,25 @@ class Coordinator:
     # ============================================================
     # Cleanup + render
     # ============================================================
+    async def _finish_accepted_agent(self, agent: Agent) -> None:
+        finisher = getattr(agent, "finish_accepted", None)
+        if finisher is not None:
+            await finisher()
+
+    def _account_agent_tokens(self, agent: Agent) -> None:
+        used = max(0, int(agent.tokens_used or 0))
+        already = self._accounted_tokens.get(agent.agent_id, 0)
+        delta = used - already
+        if delta <= 0:
+            update_agent(agent.agent_id, tokens_used=used)
+            return
+        update_agent(agent.agent_id, tokens_used=used)
+        task = get_task(self._task_id)
+        if task:
+            update_task(self._task_id,
+                        tokens_used=task["tokens_used"] + delta)
+        self._accounted_tokens[agent.agent_id] = used
+
     async def _kill_all(self) -> None:
         for agent in list(self._active_agents.values()):
             try:

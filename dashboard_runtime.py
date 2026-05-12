@@ -1,40 +1,23 @@
-﻿"""Launch and autonomy helpers for the dashboard HTTP layer."""
+"""Launch and autonomy helpers for the dashboard HTTP layer."""
+import json
 import os
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from dashboard_store import DB_PATH, list_tasks
+from launch_safety import git_safety_check
 
 
 def _git_safety_check(pd: Path) -> dict:
-    """Return {'safe': bool, 'kind': 'clean'|'dirty'|'not_git', 'detail': str}.
-    Blocks launches against a dirty git working tree by default â€” agents
-    have full write access and could overwrite uncommitted work."""
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(pd), "status", "--porcelain"],
-            capture_output=True, text=True, timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return {"safe": True, "kind": "no_git",
-                "detail": "git not available â€” proceeding without check"}
-    if out.returncode != 0:
-        return {"safe": True, "kind": "not_git",
-                "detail": "directory is not a git repo â€” agents will write directly"}
-    changes = (out.stdout or "").strip()
-    if not changes:
-        return {"safe": True, "kind": "clean", "detail": "git working tree clean"}
-    n_lines = len(changes.splitlines())
-    return {"safe": False, "kind": "dirty",
-            "detail": f"{n_lines} file(s) with uncommitted changes â€” "
-                      "commit/stash first, or override"}
+    return git_safety_check(pd)
 
 
-# Rate limiter â€” process-level, in-memory. Prevents an unattended loop
+# Rate limiter — process-level, in-memory. Prevents an unattended loop
 # from blasting the orchestrator with too many simultaneous runs. The
 # limits are deliberately generous for normal use and only bite under
 # autonomy.
@@ -60,7 +43,7 @@ SCOUT_PROMPT = (
     "up later won't see the rest of the file). Include the file path, what "
     "to change, and how to verify, all in one line. "
     "\n\n"
-    "Cover ANY kind of improvement â€” mix sizes and types: UI/UX, autonomy "
+    "Cover ANY kind of improvement — mix sizes and types: UI/UX, autonomy "
     "reliability, agent behavior, verification quality, bug fixes, missing "
     "tests, refactors, new features, performance, observability, "
     "documentation, and architecture. Don't restrict yourself to small "
@@ -122,7 +105,29 @@ def _set_autonomy(**fields):
         _AUTONOMY_STATE.update(fields)
 
 
+def _find_task_by_launch_id(launch_id: str) -> str | None:
+    if not launch_id or not DB_PATH.exists():
+        return None
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
+    try:
+        rows = conn.execute(
+            "SELECT task_id, payload FROM events WHERE kind = 'task_started' "
+            "ORDER BY ts DESC LIMIT 100"
+        ).fetchall()
+    finally:
+        conn.close()
+    for task_id, payload in rows:
+        try:
+            data = json.loads(payload or "{}")
+        except json.JSONDecodeError:
+            continue
+        if data.get("launch_id") == launch_id:
+            return task_id
+    return None
+
+
 def _wait_for_task_completion(most_recent_before: str | None,
+                              launch_id: str | None = None,
                               max_wait_sec: int = 720) -> tuple[str | None, str | None]:
     """Wait for a NEW task (different id from most_recent_before) to appear
     and reach a terminal state. Returns (task_id, final_status) or
@@ -132,10 +137,15 @@ def _wait_for_task_completion(most_recent_before: str | None,
     while time.time() < appear_until:
         if _AUTONOMY_STOP.wait(timeout=2):
             return (None, None)
-        tasks = list_tasks()
-        if tasks and tasks[0]["id"] != most_recent_before:
-            new_tid = tasks[0]["id"]
-            break
+        if launch_id:
+            new_tid = _find_task_by_launch_id(launch_id)
+            if new_tid:
+                break
+        else:
+            tasks = list_tasks()
+            if tasks and tasks[0]["id"] != most_recent_before:
+                new_tid = tasks[0]["id"]
+                break
     if not new_tid:
         return (None, None)
     terminal = ("done", "killed", "failed")
@@ -159,7 +169,7 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                    auto_commit: bool, engine: str = "") -> None:
     """Background thread: pull next task from the ideas queue, run it,
     mark attempted. Refill via the SCOUT when the queue is empty.
-    `engine` is "claude" / "codex" / "" â€” when set, every spawned task
+    `engine` is "claude" / "codex" / "" — when set, every spawned task
     runs on that engine via ORCHESTRATOR_ENGINE env var."""
     _set_autonomy(running=True, started_at=time.time(), completed=0,
                   max_iterations=max_iter, interval_seconds=interval_sec,
@@ -192,7 +202,8 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                     if _AUTONOMY_STOP.wait(timeout=30):
                         break
                     continue
-                tid, status = _wait_for_task_completion(mrb)
+                tid, status = _wait_for_task_completion(
+                    mrb, launch_id=res.get("launch_id"))
                 _set_autonomy(last_task_id=tid, last_status=f"scout:{status}")
                 ideas = _read_ideas_queue(project_dir)
                 if not ideas:
@@ -216,7 +227,8 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                     break
                 continue
 
-            new_tid, final_status = _wait_for_task_completion(most_recent_before)
+            new_tid, final_status = _wait_for_task_completion(
+                most_recent_before, launch_id=res.get("launch_id"))
             if new_tid is None:
                 _set_autonomy(last_error="task never appeared in DB",
                               last_status="orphan?")
@@ -262,6 +274,8 @@ def launch_run(description: str, project_dir: str = "",
 
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
+    launch_id = f"launch_{uuid.uuid4().hex[:12]}"
+    env["ORCHESTRATOR_LAUNCH_ID"] = launch_id
     safety = None
     if project_dir:
         pd = Path(project_dir).expanduser().resolve()
@@ -272,11 +286,16 @@ def launch_run(description: str, project_dir: str = "",
             return {"ok": False, "error": safety["detail"],
                     "kind": safety["kind"], "blocking": True}
         env["PROJECT_DIR"] = str(pd)
+        if force:
+            env["ORCHESTRATOR_FORCE_DIRTY"] = "1"
+        else:
+            env.pop("ORCHESTRATOR_FORCE_DIRTY", None)
         env["WORKTREE_ROOT"] = os.environ.get(
             "WORKTREE_ROOT", str(pd / "logs" / "worktrees"))
     else:
         env.pop("PROJECT_DIR", None)  # don't leak from server's own env
         env.pop("WORKTREE_ROOT", None)
+        env.pop("ORCHESTRATOR_FORCE_DIRTY", None)
     if auto_commit and project_dir:
         env["AUTO_COMMIT"] = "1"
     else:
@@ -290,12 +309,12 @@ def launch_run(description: str, project_dir: str = "",
 
     # Capture subprocess stderr to a per-launch log file so silent crashes
     # leave a forensic trail. Stdout is still DEVNULL'd (we don't need
-    # the streamed output â€” everything important is in SQLite). Logs
+    # the streamed output — everything important is in SQLite). Logs
     # are written to logs/launches/run-<timestamp>.err and rotated by
     # virtue of new filenames; manual cleanup if they pile up.
     log_dir = repo_dir / "logs" / "launches"
     log_dir.mkdir(parents=True, exist_ok=True)
-    err_path = log_dir / f"run-{int(now)}.err"
+    err_path = log_dir / f"run-{int(now * 1000)}-{launch_id[-6:]}.err"
     err_log = open(err_path, "wb")
     popen_kwargs = dict(
         cwd=repo_dir,
@@ -321,7 +340,8 @@ def launch_run(description: str, project_dir: str = "",
     # safe to close. Prevents a file-handle leak in the dashboard.
     err_log.close()
     _LAUNCH_TIMES.append(now)
-    out = {"ok": True, "pid": proc.pid, "stderr_log": str(err_path)}
+    out = {"ok": True, "pid": proc.pid, "stderr_log": str(err_path),
+           "launch_id": launch_id}
     if safety:
         out["safety"] = safety
     return out

@@ -27,6 +27,7 @@ import tempfile
 from pathlib import Path
 
 from coordinator import Coordinator, CoordinatorConfig
+from launch_safety import git_safety_check
 
 
 def main() -> int:
@@ -39,6 +40,13 @@ def main() -> int:
 
     project_dir_raw = os.environ.get("PROJECT_DIR", "").strip()
     project_dir = Path(project_dir_raw).resolve() if project_dir_raw else None
+    if project_dir:
+        safety = git_safety_check(project_dir)
+        force_dirty = os.environ.get("ORCHESTRATOR_FORCE_DIRTY", "").lower()
+        if not safety["safe"] and force_dirty not in ("1", "true", "yes", "on"):
+            print(f"refusing PROJECT_DIR launch: {safety['detail']}")
+            print("set ORCHESTRATOR_FORCE_DIRTY=1 to override")
+            return 2
     worktree_root_raw = os.environ.get("WORKTREE_ROOT", "").strip()
     worktree_root = Path(worktree_root_raw).resolve() if worktree_root_raw else None
 

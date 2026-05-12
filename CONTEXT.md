@@ -78,7 +78,8 @@ tasks** on a real project directory. To use:
 1. Set `PROJECT_DIR` env var (or paste the path / click "use repo" in
    the dashboard launcher).
 2. Commit or stash any uncommitted work in that dir — the dashboard
-   will block dirty-repo launches by default.
+   and CLI will block dirty-repo launches by default. CLI override is
+   explicit: `ORCHESTRATOR_FORCE_DIRTY=1`.
 3. Submit a small, well-bounded task via the dashboard or
    `python run.py "..."`.
 4. Watch the events stream — you'll see `tool_use` events showing

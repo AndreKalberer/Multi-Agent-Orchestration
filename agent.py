@@ -524,7 +524,26 @@ class Agent:
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 self._proc.kill()
-        update_agent(self.agent_id, status="killed", finished_at=time.time())
+                await self._proc.wait()
+            update_agent(self.agent_id, status="killed", finished_at=time.time())
+
+    async def finish_accepted(self, status: str = "done",
+                              timeout: float = 2.0) -> None:
+        """Stop a subprocess after the coordinator accepted a terminal
+        protocol message. This prevents orphaned CLI processes without
+        recording successful agents as killed."""
+        if self._proc and self._proc.returncode is None:
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                self._proc.terminate()
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    self._proc.kill()
+                    await self._proc.wait()
+        update_agent(self.agent_id, status=status, finished_at=time.time(),
+                     tokens_used=self._tokens_used)
 
     @property
     def tokens_used(self) -> int:
