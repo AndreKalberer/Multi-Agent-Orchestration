@@ -39,10 +39,10 @@ step 3.)
 | `roles.py`       | Static roles + dynamic lead/solo builders       |
 | `agent.py`       | Wraps one Claude Code or Codex subprocess; parses protocol |
 | `coordinator.py` | Dispatch → execute → monitor lifecycle          |
-| `dashboard.py`   | Local dashboard HTTP entrypoint                 |
-| `dashboard_store.py` | Dashboard SQLite read helpers              |
-| `dashboard_runtime.py` | Dashboard launch/autonomy helpers        |
-| `dashboard_frontend.py` | Embedded dashboard HTML/CSS/JS          |
+| `dashboard/`     | Local dashboard package (server, runtime, store, frontend) |
+| `worktrees.py`   | Git-worktree helpers for TEAM-mode self-improvement |
+| `verification.py` | Verifier + auto-commit + regression-revert pipeline |
+| `launch_safety.py` | Shared dirty-repo gate for CLI and dashboard launches |
 | `run.py`         | CLI entrypoint                                  |
 
 ## Static roles
@@ -75,7 +75,8 @@ first, or set `ORCHESTRATOR_FORCE_DIRTY=1` / use the dashboard override.
 To inspect and launch runs from the local dashboard:
 
 ```bash
-python dashboard.py
+py -m dashboard                 # serves on http://localhost:8765/
+py -m dashboard --port 9000     # custom port
 ```
 
 ## Inspecting a run

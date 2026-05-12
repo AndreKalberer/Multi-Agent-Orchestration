@@ -1,9 +1,9 @@
 """
 Dashboard HTTP entrypoint: stdlib-only server for the orchestrator event log.
 
-Run:
-    py dashboard.py            # serves on http://localhost:8765/
-    py dashboard.py --port 9000
+Run from the repo root:
+    py -m dashboard                 # serves on http://localhost:8765/
+    py -m dashboard --port 9000
 
 The dashboard polls SQLite (logs/orchestrator.db) and renders the live
 state of running and past tasks. New tasks can be submitted from the UI
@@ -30,17 +30,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 
-from dashboard_store import (
+from dashboard.store import (
     DB_PATH, get_events, get_ideas_log, get_task_summary, list_tasks,
 )
-
-
-from dashboard_runtime import (
+from dashboard.runtime import (
     SCOUT_PROMPT, _AUTONOMY_LOCK, _AUTONOMY_STATE, _AUTONOMY_STOP,
     _autonomy_loop, launch_run,
 )
-
-from dashboard_frontend import INDEX_HTML
+from dashboard.frontend import INDEX_HTML
 
 
 # ============================================================================
@@ -81,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             self._send_json({
-                "repo_dir": str(Path(__file__).resolve().parent),
+                "repo_dir": str(Path(__file__).resolve().parent.parent),
             })
             return
 
@@ -173,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/ideas/generate":
             project_dir = (body.get("project_dir") or "").strip()
             if not project_dir:
-                project_dir = str(Path(__file__).resolve().parent)
+                project_dir = str(Path(__file__).resolve().parent.parent)
             engine = (body.get("engine") or "codex").strip() or "codex"
             self._send_json(launch_run(SCOUT_PROMPT, project_dir=project_dir,
                                        force=False, auto_commit=False,

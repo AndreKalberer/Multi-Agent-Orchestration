@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from dashboard_store import DB_PATH, list_tasks
+from dashboard.store import DB_PATH, list_tasks
 from launch_safety import git_safety_check
 
 
@@ -267,7 +267,8 @@ def launch_run(description: str, project_dir: str = "",
                 f"{_LAUNCH_RATE_MAX} launches per "
                 f"{int(_LAUNCH_RATE_WINDOW_SEC)}s. Try again in {wait}s."}
 
-    repo_dir = Path(__file__).parent
+    # dashboard/runtime.py → parent is dashboard/, parent.parent is repo root.
+    repo_dir = Path(__file__).parent.parent
     run_py = repo_dir / "run.py"
     if not run_py.exists():
         return {"ok": False, "error": f"run.py not found at {run_py}"}

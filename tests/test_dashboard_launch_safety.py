@@ -4,8 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import dashboard_runtime
-from dashboard import SCOUT_PROMPT, launch_run
+from dashboard import SCOUT_PROMPT, launch_run, runtime as dashboard_runtime
 
 
 class TestDashboardLaunchSafety(unittest.TestCase):
@@ -39,7 +38,7 @@ class TestDashboardLaunchSafety(unittest.TestCase):
                 DummyPopen._next_pid += 1
 
         dashboard_runtime._LAUNCH_TIMES.clear()
-        with patch("dashboard_runtime.subprocess.Popen", DummyPopen):
+        with patch("dashboard.runtime.subprocess.Popen", DummyPopen):
             first = launch_run("first")
             second = launch_run("second")
 

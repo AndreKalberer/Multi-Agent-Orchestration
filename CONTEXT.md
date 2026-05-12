@@ -61,14 +61,18 @@ SQLite via `store.py` — that event log is the source of truth.
 | File             | Responsibility                              | LoC |
 | ---------------- | ------------------------------------------- | --- |
 | `run.py`         | CLI entrypoint                              | ~75 |
-| `coordinator.py` | Dispatch / execute / monitor lifecycle      | ~1,450 |
+| `coordinator.py` | Dispatch / execute / monitor lifecycle      | ~960 |
 | `agent.py`       | Wraps Claude Code or Codex subprocesses; protocol parsing | ~530 |
 | `roles.py`       | Static roles + dynamic lead/solo builders   | ~560 |
 | `store.py`       | SQLite schema + event log                   | ~180 |
-| `dashboard.py`   | Local dashboard HTTP entrypoint             | ~190 |
-| `dashboard_store.py` | Dashboard SQLite read helpers          | ~110 |
-| `dashboard_runtime.py` | Dashboard launch/autonomy helpers    | ~300 |
-| `dashboard_frontend.py` | Embedded dashboard HTML/CSS/JS      | ~2,565 |
+| `worktrees.py`   | TEAM-mode worktree create/merge/cleanup pipeline | ~480 |
+| `verification.py` | Verifier agent + auto-commit + regression-revert | ~290 |
+| `launch_safety.py` | Dirty-git-repo gate (shared by CLI + dashboard) | ~25 |
+| `dashboard/server.py`   | HTTP handler + `py -m dashboard` entrypoint | ~210 |
+| `dashboard/store.py`    | Dashboard SQLite read helpers + ideas-queue API | ~125 |
+| `dashboard/runtime.py`  | Task-launch helpers + autonomy background loop | ~320 |
+| `dashboard/frontend.py` | Embedded HTML/CSS/JS served at GET /        | ~2,565 |
+| `tests/`         | 12 test files, 32 tests; `py -m unittest discover -s tests -t .` | — |
 
 ## Self-improvement readiness (2026-05-08)
 

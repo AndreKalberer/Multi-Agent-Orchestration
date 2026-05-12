@@ -3,7 +3,11 @@ import json
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "logs" / "orchestrator.db"
+# dashboard/store.py → parent is dashboard/, parent.parent is repo root.
+# The SQLite database lives at <repo_root>/logs/orchestrator.db, written by
+# store.py (root module) and read by everything in the dashboard package.
+_REPO_ROOT = Path(__file__).parent.parent
+DB_PATH = _REPO_ROOT / "logs" / "orchestrator.db"
 IDEAS_FILENAME = Path("logs") / "ideas.md"
 
 
@@ -59,7 +63,7 @@ def _idea_row(status: str, text: str, line: int) -> dict:
 
 
 def get_ideas_log(project_dir: str = "") -> dict:
-    base = Path(project_dir).expanduser() if project_dir else Path(__file__).parent
+    base = Path(project_dir).expanduser() if project_dir else _REPO_ROOT
     path = base / IDEAS_FILENAME
     upcoming: list[dict] = []
     completed: list[dict] = []
