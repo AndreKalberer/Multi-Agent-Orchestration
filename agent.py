@@ -219,11 +219,15 @@ class Agent:
             "--json",
             "--skip-git-repo-check",
             "-C", str(self.workdir),
-            # Always bypass approvals — interactive trust prompts would
-            # block forever in -p mode. The orchestrator's own project_dir
-            # gate is the actual sandbox layer.
-            "--dangerously-bypass-approvals-and-sandbox",
         ]
+        tools = cfg.get("allowed_tools", [])
+        if tools:
+            # Interactive trust prompts would block forever in exec mode.
+            # Only roles explicitly granted tools get the unsafe bypass;
+            # pure reasoning roles stay read-only.
+            cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+        else:
+            cmd += ["--sandbox", "read-only"]
 
         # Map claude model aliases to codex reasoning_effort. Claude's
         # opus/sonnet/haiku tiers correspond to depth-of-thinking on
