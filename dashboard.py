@@ -1,4 +1,4 @@
-﻿"""
+"""
 Dashboard HTTP entrypoint: stdlib-only server for the orchestrator event log.
 
 Run:
@@ -7,7 +7,7 @@ Run:
 
 The dashboard polls SQLite (logs/orchestrator.db) and renders the live
 state of running and past tasks. New tasks can be submitted from the UI
-(POST /api/run) â€” the server spawns run.py as a detached subprocess; the
+(POST /api/run) — the server spawns run.py as a detached subprocess; the
 new task appears in the polling cycle once it writes its first row.
 
 Design notes:
@@ -206,7 +206,7 @@ def main() -> int:
     args = p.parse_args()
 
     if not DB_PATH.exists():
-        print(f"note: {DB_PATH} does not exist yet â€” run a task first via run.py")
+        print(f"note: {DB_PATH} does not exist yet — run a task first via run.py")
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{args.host}:{args.port}/"

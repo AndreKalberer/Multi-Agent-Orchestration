@@ -1,4 +1,4 @@
-﻿"""SQLite read helpers for the dashboard HTTP layer."""
+"""SQLite read helpers for the dashboard HTTP layer."""
 import json
 import sqlite3
 from pathlib import Path

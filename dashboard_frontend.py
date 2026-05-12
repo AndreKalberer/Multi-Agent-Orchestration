@@ -1,10 +1,10 @@
-﻿"""Static frontend HTML for dashboard.py."""
+"""Static frontend HTML for dashboard.py."""
 
 INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>orchestrator â€” viewer</title>
+<title>orchestrator — viewer</title>
 <style>
   :root {
     --bg: #f4f7fb;
@@ -2252,7 +2252,7 @@ function buildHeader(task) {
   const elapsed = fmtElapsed(task.created_at, task.updated_at);
   const meta = el('div', {class: 'meta'},
     difficultyBadge(task),
-    el('span', {class: 'badge ' + (task.status||'')}, task.status || 'â€”'),
+    el('span', {class: 'badge ' + (task.status||'')}, task.status || '—'),
     task.dispatch_decision ? el('span', {class: 'badge ' + task.dispatch_decision}, task.dispatch_decision.replace('_',' ')) : null,
     el('span', {class: 'stat'},
       el('span', {class: 'num'}, (task.tokens_used||0).toLocaleString()),
@@ -2369,7 +2369,7 @@ function summarizeEvent(kind, payload) {
       break;
     case 'spawn_request':
       out.label = 'spawn request';
-      out.text = (payload.role || '') + (payload.task ? ' â€” ' + payload.task : '');
+      out.text = (payload.role || '') + (payload.task ? ' — ' + payload.task : '');
       break;
     case 'spawn_batch':
       out.label = 'spawn batch';
@@ -2377,7 +2377,7 @@ function summarizeEvent(kind, payload) {
       break;
     case 'spawn_denied':
       out.label = 'spawn denied';
-      out.text = (payload.requested_role || '') + ' â€” ' + (payload.reason || '');
+      out.text = (payload.requested_role || '') + ' — ' + (payload.reason || '');
       break;
     case 'agent_started':
       out.label = 'agent started';
@@ -2397,11 +2397,11 @@ function summarizeEvent(kind, payload) {
       break;
     case 'monitor_advisory':
       out.label = 'monitor advisory';
-      out.text = (payload.concern || '') + ' â€” ' + (payload.recommendation || '');
+      out.text = (payload.concern || '') + ' — ' + (payload.recommendation || '');
       break;
     case 'monitor_hard_stop':
       out.label = 'monitor: HARD STOP';
-      out.text = (payload.reason || '') + ' â€” ' + (payload.evidence || '');
+      out.text = (payload.reason || '') + ' — ' + (payload.evidence || '');
       break;
     case 'task_created':
       out.label = 'task created';
@@ -2468,7 +2468,7 @@ async function submitTask() {
   }
   btn.disabled = true;
   status.className = 'status';
-  status.textContent = 'startingâ€¦';
+  status.textContent = 'starting…';
   const before = new Set(state.knownTasks.map(t => t.id));
   try {
     const r = await fetch('/api/run', {
@@ -2490,8 +2490,8 @@ async function submitTask() {
     }
     status.className = 'status ok';
     let msg = 'running (pid ' + j.pid + ')';
-    if (j.safety && j.safety.kind === 'dirty') msg += ' â€” overrode dirty git';
-    else if (j.safety && j.safety.kind === 'not_git') msg += ' â€” not a git repo';
+    if (j.safety && j.safety.kind === 'dirty') msg += ' — overrode dirty git';
+    else if (j.safety && j.safety.kind === 'not_git') msg += ' — not a git repo';
     status.textContent = msg;
     input.value = '';
     forceWrap.style.display = 'none';
