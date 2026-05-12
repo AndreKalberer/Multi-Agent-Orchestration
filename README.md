@@ -1,7 +1,8 @@
 # Orchestrator — Step 2 (dynamic topology)
 
-A Python coordinator that runs **Claude Code** subprocesses as agents,
-with the topology decided per-task instead of hard-coded.
+A Python coordinator that runs CLI subprocesses as agents, with the
+topology decided per-task instead of hard-coded. Claude Code is the
+default engine; selected roles can run through Codex.
 
 ## What's new vs. step 1
 
@@ -36,8 +37,12 @@ step 3.)
 | ---------------- | ----------------------------------------------- |
 | `store.py`       | SQLite schema, event log, task/agent records    |
 | `roles.py`       | Static roles + dynamic lead/solo builders       |
-| `agent.py`       | Wraps one Claude Code subprocess; parses protocol |
+| `agent.py`       | Wraps one Claude Code or Codex subprocess; parses protocol |
 | `coordinator.py` | Dispatch → execute → monitor lifecycle          |
+| `dashboard.py`   | Local dashboard HTTP entrypoint                 |
+| `dashboard_store.py` | Dashboard SQLite read helpers              |
+| `dashboard_runtime.py` | Dashboard launch/autonomy helpers        |
+| `dashboard_frontend.py` | Embedded dashboard HTML/CSS/JS          |
 | `run.py`         | CLI entrypoint                                  |
 
 ## Static roles
@@ -63,6 +68,12 @@ Optional env vars:
 TOKEN_BUDGET=1000000 AGENT_SLOTS=15 MAX_DEPTH=4 python run.py "..."
 ```
 
+To inspect and launch runs from the local dashboard:
+
+```bash
+python dashboard.py
+```
+
 ## Inspecting a run
 
 ```bash
@@ -76,19 +87,14 @@ sqlite3 logs/orchestrator.db
 
 ## What still isn't built (step 3)
 
-- **Live web dashboard.** Right now everything streams to the terminal.
-  The event log is structured, so a small FastAPI + HTMX viewer is the
-  next obvious thing.
 - **Auto-promotion on ESCALATE.** When a solo agent escalates, currently
   we just stop and surface the partial output. A future version re-runs
   the dispatcher with the partial output as context to build a team.
 - **Advisories actually nudging the lead mid-stream.** Right now they're
   delivered at the next spawn approval (prepended to the spawn's prompt).
   True mid-stream nudges require multi-turn Claude Code, not `-p`.
-- **Result piping back to the lead.** When a child agent completes, its
-  output is logged but not yet re-prompted into the lead. The lead
-  currently has to infer success from the event log. Step 3 fixes this
-  with a proper "child finished, here's their output" re-prompt.
+- **Complexity-driven restructuring.** `COMPLEXITY_UPDATE` is logged,
+  but it does not yet pause and re-dispatch a running task.
 
 ## Known sharp edges
 
@@ -99,3 +105,6 @@ sqlite3 logs/orchestrator.db
   The advisory-then-hard-stop tiering exists to absorb this.
 - **`claude` binary path.** If your install is in a non-standard
   location, edit `agent.py` `_build_command` to use the full path.
+- **Codex write access.** Codex roles with tools run non-interactively
+  with approvals and sandboxing bypassed. No-tool Codex roles stay
+  read-only.

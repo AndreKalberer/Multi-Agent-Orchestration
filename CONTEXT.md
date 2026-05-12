@@ -38,17 +38,19 @@ These were debated and settled. Don't relitigate without strong reason.
    `SPAWN_BATCH`. Otherwise the second thinker sees the first's output
    through context and converges, killing the divergence.
 
-5. **Claude Code is the engine for every agent.** The user's plan covers
-   Claude Code; direct API calls would burn API credits. Every agent is
-   a `claude -p` subprocess.
+5. **Claude Code is the default engine, with Codex supported per role.**
+   The original design used Claude Code for every agent. `agent.py` now
+   also supports Codex through `codex exec`; roles can opt into it with
+   `engine: "codex"`, or the whole run can be overridden with
+   `ORCHESTRATOR_ENGINE`.
 
 ## Architecture in one paragraph
 
 `run.py` calls `Coordinator.run_task(description)`. The Coordinator
 spawns a `dispatcher` agent which outputs FAST_PATH / SOLO / TEAM. For
 SOLO and TEAM, the Coordinator launches the chosen agent and starts a
-parallel monitor loop. Each agent is an `Agent` (a `claude -p`
-subprocess) whose stdout is parsed for protocol messages
+parallel monitor loop. Each agent is an `Agent` subprocess (`claude -p`
+or `codex exec`, depending on role/override) whose stdout is parsed for protocol messages
 (`SPAWN_REQUEST`, `SPAWN_BATCH`, `TASK_COMPLETE`, `COMPLEXITY_UPDATE`,
 `ESCALATE`). The Coordinator handles spawn requests by checking
 budget/depth/permissions, then launches children. Everything writes to
@@ -58,11 +60,15 @@ SQLite via `store.py` — that event log is the source of truth.
 
 | File             | Responsibility                              | LoC |
 | ---------------- | ------------------------------------------- | --- |
-| `run.py`         | CLI entrypoint                              | ~50 |
-| `coordinator.py` | Dispatch → execute → monitor lifecycle      | ~560 |
-| `agent.py`       | Wraps one Claude Code subprocess; protocol parsing | ~280 |
-| `roles.py`       | Static roles + dynamic lead/solo builders   | ~350 |
-| `store.py`       | SQLite schema + event log                   | ~200 |
+| `run.py`         | CLI entrypoint                              | ~75 |
+| `coordinator.py` | Dispatch / execute / monitor lifecycle      | ~1,450 |
+| `agent.py`       | Wraps Claude Code or Codex subprocesses; protocol parsing | ~530 |
+| `roles.py`       | Static roles + dynamic lead/solo builders   | ~560 |
+| `store.py`       | SQLite schema + event log                   | ~180 |
+| `dashboard.py`   | Local dashboard HTTP entrypoint             | ~190 |
+| `dashboard_store.py` | Dashboard SQLite read helpers          | ~110 |
+| `dashboard_runtime.py` | Dashboard launch/autonomy helpers    | ~300 |
+| `dashboard_frontend.py` | Embedded dashboard HTML/CSS/JS      | ~2,565 |
 
 ## Self-improvement readiness (2026-05-08)
 
@@ -103,6 +109,8 @@ tasks** on a real project directory. To use:
 - ✅ Budget enforcement (token, agent slot, depth)
 - ✅ Append-only event log in SQLite
 - ✅ Live terminal output of agent activity
+- ✅ Local web dashboard for run launch, task/event inspection, and autonomy controls
+- ✅ Optional Codex engine support via role config or `ORCHESTRATOR_ENGINE`
 - ✅ Heartbeat + timeout per agent
 
 ## What's NOT built (despite the conversation implying otherwise)
@@ -139,8 +147,6 @@ These are open. See "The 12-item issue list" below for the full picture.
   prompt that says "Do NOT invent or infer work the specialists did
   not explicitly report." Stronger fix would be giving the synth a
   Read tool to verify outputs on disk; deferred.
-
-- ❌ Web dashboard. Terminal output only.
 
 ## The 12-item issue list (from the chat — work top-down)
 
@@ -372,7 +378,7 @@ docs and a real run." Concretely:
 - New roles go in `roles.py` `ROLES` dict (if static) or are built via
   `build_lead_role` / `build_solo_role` (if dynamic).
 - Every state change is logged via `store.log_event` so the dashboard
-  (when built) can replay history.
+  can replay history.
 - No external dependencies — stdlib only. Adding one requires updating
   this file with the reason.
 

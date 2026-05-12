@@ -268,12 +268,13 @@ class Coordinator:
     # ============================================================
     async def _run_solo(self, description: str, data: dict) -> str:
         role_name = data.get("role_name", "solo")
-        self._dynamic_roles[role_name] = build_solo_role(
-            role_name=role_name,
-            system_prompt=data.get("system_prompt", ""),
-            allowed_tools=data.get("allowed_tools", []),
-            token_budget=data.get("token_budget", 80_000),
-        )
+        if role_name != "creative_task_scout":
+            self._dynamic_roles[role_name] = build_solo_role(
+                role_name=role_name,
+                system_prompt=data.get("system_prompt", ""),
+                allowed_tools=data.get("allowed_tools", []),
+                token_budget=data.get("token_budget", 80_000),
+            )
         agent_id = await self._spawn_agent(
             role=role_name, prompt=description, depth=0,
             parent_agent_id=None,
@@ -527,6 +528,7 @@ class Coordinator:
 
             elif msg.kind == "complete":
                 final = msg.content
+                break
 
             elif msg.kind == "complexity":
                 score = msg.data.get("score")
@@ -1266,9 +1268,11 @@ class Coordinator:
         Returns None to mean 'use the default workdir resolution' (the
         existing behavior — child gets project_dir or workspace_root).
 
-        On any failure (worktree_root not set, parent not a lead, git
-        command fails), logs and returns None — the spawn proceeds in
-        the shared project_dir, which is the pre-TEAM-2/6 behavior.
+        If worktree_root is missing or the parent is not a lead, returns
+        None to preserve the default behavior. If git worktree creation
+        fails after TEAM isolation was requested, logs and raises so TEAM
+        self-improvement fails closed instead of writing into shared
+        project_dir.
         """
         if self.config.project_dir is None:
             return None
@@ -1417,12 +1421,32 @@ class Coordinator:
             except Exception:
                 pass
 
+    def _stdout_prefers_ascii(self) -> bool:
+        encoding = getattr(sys.stdout, "encoding", None) or ""
+        return "utf" not in encoding.lower()
+
+    def _console_print(self, line: str) -> None:
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+            safe = line.encode(encoding, errors="backslashreplace").decode(encoding)
+            print(safe)
+
     def _render_message(self, agent: Agent, msg: AgentMessage) -> None:
+        ascii_console = self._stdout_prefers_ascii()
+        tool_marker = "TOOL" if ascii_console else "⚙"
+        spawn_arrow = "->" if ascii_console else "→"
+        ellipsis = "..." if ascii_console else "…"
+        complete_marker = "[OK]" if ascii_console else "✓"
+        escalate_marker = "WARN" if ascii_console else "⚠"
+        complexity_marker = "DELTA" if ascii_console else "Δ"
+        error_marker = "ERROR" if ascii_console else "✗"
         prefix = f"[{agent.role}@d{agent.depth} {agent.agent_id[-6:]}]"
         if msg.kind == "text":
             text = msg.content.strip()
             if text:
-                print(f"{prefix} {text[:300]}")
+                self._console_print(f"{prefix} {text[:300]}")
         elif msg.kind == "tool_use":
             name = msg.data.get("name", "?")
             inp = msg.data.get("input", {}) or {}
@@ -1433,22 +1457,26 @@ class Coordinator:
                       or inp.get("description") or "")
             target = str(target).replace("\n", " ")
             if len(target) > 90:
-                target = target[:87] + "…"
-            print(f"{prefix} ⚙ {name}{('  ' + target) if target else ''}")
+                target = target[:87] + ellipsis
+            self._console_print(
+                f"{prefix} {tool_marker} {name}{('  ' + target) if target else ''}"
+            )
         elif msg.kind == "spawn_request":
-            print(f"{prefix} SPAWN→ {msg.data.get('role')}: "
-                  f"{msg.data.get('task','')[:120]}")
+            self._console_print(f"{prefix} SPAWN{spawn_arrow} {msg.data.get('role')}: "
+                                f"{msg.data.get('task','')[:120]}")
         elif msg.kind == "spawn_batch":
             roles = [r.get("role") for r in msg.data.get("requests", [])]
-            print(f"{prefix} SPAWN_BATCH→ {roles} (concurrent)")
+            self._console_print(f"{prefix} SPAWN_BATCH{spawn_arrow} {roles} (concurrent)")
         elif msg.kind == "complete":
-            print(f"{prefix} ✓ COMPLETE")
+            self._console_print(f"{prefix} {complete_marker} COMPLETE")
         elif msg.kind == "escalate":
-            print(f"{prefix} ⚠ ESCALATE: {msg.data.get('reason','')[:200]}")
+            self._console_print(
+                f"{prefix} {escalate_marker} ESCALATE: {msg.data.get('reason','')[:200]}"
+            )
         elif msg.kind in ("dispatch_fast_path", "dispatch_solo", "dispatch_team"):
             kind_short = msg.kind.replace("dispatch_", "")
-            print(f"{prefix} DISPATCH → {kind_short.upper()}")
+            self._console_print(f"{prefix} DISPATCH {spawn_arrow} {kind_short.upper()}")
         elif msg.kind == "complexity":
-            print(f"{prefix} Δ complexity={msg.data.get('score')}")
+            self._console_print(f"{prefix} {complexity_marker} complexity={msg.data.get('score')}")
         elif msg.kind == "error":
-            print(f"{prefix} ✗ ERROR: {msg.content[:200]}")
+            self._console_print(f"{prefix} {error_marker} ERROR: {msg.content[:200]}")
