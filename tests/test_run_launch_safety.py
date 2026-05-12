@@ -19,9 +19,11 @@ class TestRunLaunchSafety(unittest.TestCase):
             env = os.environ.copy()
             env["PROJECT_DIR"] = str(repo)
             env.pop("ORCHESTRATOR_FORCE_DIRTY", None)
+            # run.py lives at the repo root (one level up from tests/).
+            repo_root = Path(__file__).resolve().parent.parent
             result = subprocess.run(
                 [sys.executable, "run.py", "should not launch"],
-                cwd=Path(__file__).parent,
+                cwd=repo_root,
                 env=env,
                 capture_output=True,
                 text=True,
