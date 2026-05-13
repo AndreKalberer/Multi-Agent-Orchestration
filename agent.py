@@ -42,10 +42,16 @@ def _resolve_binary(name: str) -> str:
     bare name. Falls back to the bare name if not found — letting the
     subprocess error message surface naturally."""
     if name == "codex":
+        # Env overrides win unconditionally.
         for env_name in ("ORCHESTRATOR_CODEX_BIN", "CODEX_BIN"):
             override = os.environ.get(env_name, "").strip()
             if override:
                 return override
+        # Prefer PATH so a winget/scoop/manual reinstall is picked up;
+        # only fall back to the bundled npm shim if PATH has nothing.
+        found = shutil.which(name)
+        if found:
+            return found
         appdata = os.environ.get("APPDATA", "")
         if appdata:
             bundled = (
@@ -58,6 +64,7 @@ def _resolve_binary(name: str) -> str:
                     return str(bundled)
             except OSError:
                 return str(bundled)
+        return name
     found = shutil.which(name)
     if found:
         return found
@@ -117,6 +124,49 @@ class AgentMessage:
     data: dict = field(default_factory=dict)
 
 
+def _parse_protocol_text(text: str) -> "AgentMessage":
+    """Match a block of agent text against protocol markers and return
+    the most-specific AgentMessage. Falls back to AgentMessage('text', text).
+
+    Order of precedence (more specific first):
+      SPAWN_BATCH (array) → SPAWN_REQUEST → ESCALATE
+      SOLO / TEAM / FAST_PATH                       (dispatcher)
+      HARD_STOP → ADVISORY → HEALTHY                (monitor)
+      COMPLEXITY_UPDATE
+      VERIFY_PASS / VERIFY_FAIL
+      TASK_COMPLETE
+    """
+    if (data := _extract_json_after(text, "SPAWN_BATCH:", "[")) is not None:
+        if isinstance(data, list):
+            return AgentMessage("spawn_batch", text, {"requests": data})
+        return AgentMessage("error", "malformed SPAWN_BATCH: not a JSON array")
+    if (data := _extract_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
+        return AgentMessage("spawn_request", text, data)
+    if (data := _extract_json_after(text, "ESCALATE:", "{")) is not None:
+        return AgentMessage("escalate", text, data)
+    if (data := _extract_json_after(text, "SOLO:", "{")) is not None:
+        return AgentMessage("dispatch_solo", text, data)
+    if (data := _extract_json_after(text, "TEAM:", "{")) is not None:
+        return AgentMessage("dispatch_team", text, data)
+    if m := FAST_PATH_RE.search(text):
+        return AgentMessage("dispatch_fast_path", m.group(1).strip())
+    if (data := _extract_json_after(text, "HARD_STOP:", "{")) is not None:
+        return AgentMessage("monitor_hard_stop", text, data)
+    if (data := _extract_json_after(text, "ADVISORY:", "{")) is not None:
+        return AgentMessage("monitor_advisory", text, data)
+    if m := MONITOR_HEALTHY_RE.search(text):
+        return AgentMessage("monitor_healthy", m.group(1).strip())
+    if (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
+        return AgentMessage("complexity", text, data)
+    if (data := _extract_json_after(text, "VERIFY_PASS:", "{")) is not None:
+        return AgentMessage("verify_pass", text, data)
+    if (data := _extract_json_after(text, "VERIFY_FAIL:", "{")) is not None:
+        return AgentMessage("verify_fail", text, data)
+    if m := COMPLETE_RE.search(text):
+        return AgentMessage("complete", m.group(1).strip())
+    return AgentMessage("text", text)
+
+
 @dataclass
 class Agent:
     agent_id: str
@@ -137,6 +187,11 @@ class Agent:
     _proc: Optional[asyncio.subprocess.Process] = None
     _tokens_used: int = 0
     _output_buffer: list[str] = field(default_factory=list)
+    # Drained stderr bytes + the task that fills them. We read stderr
+    # concurrently with stdout so a chatty child can't fill the pipe
+    # buffer (~64 KB) and deadlock waiting for us to drain. See bug #2.
+    _stderr_buf: bytearray = field(default_factory=bytearray)
+    _stderr_task: Optional[asyncio.Task] = None
     # Session id observed from claude code's system.init event. Captured
     # so a follow-up run can `--resume` this conversation.
     session_id: Optional[str] = None
@@ -272,8 +327,26 @@ class Agent:
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,
         )
+        # Start draining stderr immediately. Without this, a child that
+        # writes >~64 KB to stderr on a successful run blocks on the
+        # pipe and stops writing stdout, masquerading as a hung agent.
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
         update_agent(self.agent_id, status="running",
                      pid=self._proc.pid, last_heartbeat=time.time())
+
+    async def _drain_stderr(self) -> None:
+        """Read stderr to EOF into self._stderr_buf. Errors are swallowed;
+        on failure the failure-branch reader will just see what we got."""
+        if not self._proc or not self._proc.stderr:
+            return
+        try:
+            while True:
+                chunk = await self._proc.stderr.read(65536)
+                if not chunk:
+                    return
+                self._stderr_buf.extend(chunk)
+        except (asyncio.CancelledError, Exception):
+            return
 
     async def stream(self) -> AsyncIterator[AgentMessage]:
         """Yield parsed messages from the agent's stdout."""
@@ -322,8 +395,15 @@ class Agent:
 
         # Process done — collect exit info
         rc = await self._proc.wait()
+        # Wait for the stderr drain to finish so the buffer is complete
+        # (and we don't leak the task). Bounded — drain exits at EOF.
+        if self._stderr_task is not None:
+            try:
+                await self._stderr_task
+            except Exception:
+                pass
         if rc != 0:
-            stderr = (await self._proc.stderr.read()).decode("utf-8", errors="replace")
+            stderr = bytes(self._stderr_buf).decode("utf-8", errors="replace")
             yield AgentMessage("error", f"exit {rc}: {stderr[:500]}")
             update_agent(self.agent_id, status="failed",
                          finished_at=time.time())
@@ -344,11 +424,12 @@ class Agent:
 
         et = evt.get("type")
 
-        # Token accounting — claude code reports usage in result events
-        usage = evt.get("usage") or evt.get("message", {}).get("usage")
-        if usage:
-            self._tokens_used += (usage.get("input_tokens", 0)
-                                  + usage.get("output_tokens", 0))
+        # Token accounting. Claude code emits `usage` on each assistant
+        # block AND on the final `result` event; `result.usage` is the
+        # authoritative cumulative count. Summing per-assistant usage
+        # double-counts (especially input tokens, which are cumulative
+        # in result.usage too) — so skip per-assistant accumulation and
+        # let the result event set the final total.
 
         if et == "assistant":
             # Assistant output — what the agent is "saying" or doing.
@@ -370,51 +451,14 @@ class Agent:
                 log_event("agent_output", task_id=self.task_id,
                           agent_id=self.agent_id,
                           payload={"text": text[:1000]})
-
-                # Check for protocol messages. Order matters:
-                # SPAWN_BATCH (array) before SPAWN_REQUEST (object);
-                # more-specific markers before generic ones.
-                if (data := _extract_json_after(text, "SPAWN_BATCH:", "[")) is not None:
-                    if isinstance(data, list):
-                        yield AgentMessage("spawn_batch", text,
-                                           {"requests": data})
-                    else:
-                        yield AgentMessage("error",
-                            "malformed SPAWN_BATCH: not a JSON array")
-                elif (data := _extract_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
-                    yield AgentMessage("spawn_request", text, data)
-                elif (data := _extract_json_after(text, "ESCALATE:", "{")) is not None:
-                    yield AgentMessage("escalate", text, data)
-                # Dispatcher decisions
-                elif (data := _extract_json_after(text, "SOLO:", "{")) is not None:
-                    yield AgentMessage("dispatch_solo", text, data)
-                elif (data := _extract_json_after(text, "TEAM:", "{")) is not None:
-                    yield AgentMessage("dispatch_team", text, data)
-                elif m := FAST_PATH_RE.search(text):
-                    yield AgentMessage("dispatch_fast_path",
-                                       m.group(1).strip())
-                # Monitor decisions
-                elif (data := _extract_json_after(text, "HARD_STOP:", "{")) is not None:
-                    yield AgentMessage("monitor_hard_stop", text, data)
-                elif (data := _extract_json_after(text, "ADVISORY:", "{")) is not None:
-                    yield AgentMessage("monitor_advisory", text, data)
-                elif m := MONITOR_HEALTHY_RE.search(text):
-                    yield AgentMessage("monitor_healthy",
-                                       m.group(1).strip())
-                elif (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
-                    yield AgentMessage("complexity", text, data)
-                # Verifier decisions
-                elif (data := _extract_json_after(text, "VERIFY_PASS:", "{")) is not None:
-                    yield AgentMessage("verify_pass", text, data)
-                elif (data := _extract_json_after(text, "VERIFY_FAIL:", "{")) is not None:
-                    yield AgentMessage("verify_fail", text, data)
-                elif m := COMPLETE_RE.search(text):
-                    yield AgentMessage("complete", m.group(1).strip())
-                else:
-                    yield AgentMessage("text", text)
+                yield _parse_protocol_text(text)
 
         elif et == "result":
-            # Final summary event from claude code
+            # Final summary event from claude code — authoritative usage.
+            usage = evt.get("usage") or evt.get("message", {}).get("usage")
+            if usage:
+                self._tokens_used = (usage.get("input_tokens", 0)
+                                     + usage.get("output_tokens", 0))
             yield AgentMessage("text", f"[agent finished, "
                                        f"tokens={self._tokens_used}]")
 
@@ -480,38 +524,7 @@ class Agent:
                 log_event("agent_output", task_id=self.task_id,
                           agent_id=self.agent_id,
                           payload={"text": text[:1000]})
-                # Reuse claude's protocol parsing — markers are engine-agnostic.
-                if (data := _extract_json_after(text, "SPAWN_BATCH:", "[")) is not None:
-                    if isinstance(data, list):
-                        yield AgentMessage("spawn_batch", text, {"requests": data})
-                    else:
-                        yield AgentMessage("error", "malformed SPAWN_BATCH: not a JSON array")
-                elif (data := _extract_json_after(text, "SPAWN_REQUEST:", "{")) is not None:
-                    yield AgentMessage("spawn_request", text, data)
-                elif (data := _extract_json_after(text, "ESCALATE:", "{")) is not None:
-                    yield AgentMessage("escalate", text, data)
-                elif (data := _extract_json_after(text, "SOLO:", "{")) is not None:
-                    yield AgentMessage("dispatch_solo", text, data)
-                elif (data := _extract_json_after(text, "TEAM:", "{")) is not None:
-                    yield AgentMessage("dispatch_team", text, data)
-                elif m := FAST_PATH_RE.search(text):
-                    yield AgentMessage("dispatch_fast_path", m.group(1).strip())
-                elif (data := _extract_json_after(text, "HARD_STOP:", "{")) is not None:
-                    yield AgentMessage("monitor_hard_stop", text, data)
-                elif (data := _extract_json_after(text, "ADVISORY:", "{")) is not None:
-                    yield AgentMessage("monitor_advisory", text, data)
-                elif m := MONITOR_HEALTHY_RE.search(text):
-                    yield AgentMessage("monitor_healthy", m.group(1).strip())
-                elif (data := _extract_json_after(text, "COMPLEXITY_UPDATE:", "{")) is not None:
-                    yield AgentMessage("complexity", text, data)
-                elif (data := _extract_json_after(text, "VERIFY_PASS:", "{")) is not None:
-                    yield AgentMessage("verify_pass", text, data)
-                elif (data := _extract_json_after(text, "VERIFY_FAIL:", "{")) is not None:
-                    yield AgentMessage("verify_fail", text, data)
-                elif m := COMPLETE_RE.search(text):
-                    yield AgentMessage("complete", m.group(1).strip())
-                else:
-                    yield AgentMessage("text", text)
+                yield _parse_protocol_text(text)
                 return
 
         # turn.started and unknown events: ignore.
