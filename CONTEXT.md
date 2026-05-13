@@ -128,9 +128,20 @@ These are open. See "The 12-item issue list" below for the full picture.
   low-quality and recursive failure modes are hard to bound. The user
   asked for it; it's intentionally not built; revisit if needed.
 
-- ❌ Complexity-driven mid-task restructuring — `COMPLEXITY_UPDATE` is
-  logged but doesn't trigger anything. No detection of "score crossed
-  threshold → pause → re-dispatch with current state."
+- ✅ Complexity-driven mid-task restructuring — **LANDED 2026-05-13**.
+  When an agent emits `COMPLEXITY_UPDATE` with a score at or above the
+  configurable threshold (default 8, set via
+  `CoordinatorConfig.complexity_redispatch_threshold`), the coordinator:
+  (1) logs `complexity_redispatch_requested` with score + threshold,
+  (2) breaks the current agent's stream loop,
+  (3) re-runs the dispatcher with the original task description plus the
+  agent's accumulated partial output as context, then drives the new
+  topology to completion.  An instance-level `_complexity_redispatched`
+  flag prevents infinite loops — subsequent high-score updates from the
+  re-dispatched agent are logged but do not trigger a second re-dispatch.
+  The original task is stored on the Coordinator at `run_task` time so
+  re-dispatch always has the authoritative description.
+  Verified by `test_coordinator_complexity.py` (3 tests, all pass).
 
 - ❌ Auto-promotion when a solo agent ESCALATEs — currently surfaces
   partial output and stops. Should re-run dispatcher with context.
@@ -345,8 +356,8 @@ These are open. See "The 12-item issue list" below for the full picture.
 
 8. **"Agents creating agents."** See above. Open question whether to
    build it given known failure modes.
-9. **Complexity-rethinking loop during the task.** See above. The
-   protocol exists; the actual restructuring logic does not.
+9. ~~**Complexity-rethinking loop during the task.**~~ **LANDED
+   2026-05-13.** See "What's actually built" above for details.
 
 ### Design questions worth pressure-testing
 

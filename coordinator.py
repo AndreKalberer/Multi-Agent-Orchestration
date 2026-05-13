@@ -59,6 +59,7 @@ class CoordinatorConfig:
     max_depth: int = 3
     monitor_interval: float = 90.0           # seconds between monitor wakes
     monitor_advisory_threshold: int = 1      # how many advisories before HARD_STOP is allowed
+    complexity_redispatch_threshold: int = 8  # COMPLEXITY_UPDATE score that triggers re-dispatch
     workspace_root: Path = Path(tempfile.gettempdir()) / "orchestrator-workspaces"
     # If set, ALL agents on this run use this directory as their working
     # directory instead of an isolated empty workdir under workspace_root.
@@ -112,6 +113,8 @@ class Coordinator:
     _advisories: _AdvisoryQueue = field(default_factory=_AdvisoryQueue)
     _hard_stop_reason: Optional[str] = None
     _accounted_tokens: dict[str, int] = field(default_factory=dict)
+    _original_task: Optional[str] = None
+    _complexity_redispatched: bool = False
 
     # ============================================================
     # Top-level entrypoint
@@ -130,6 +133,7 @@ class Coordinator:
             agent_slot_budget=self.config.agent_slot_budget,
             max_depth=self.config.max_depth,
         )
+        self._original_task = description
         update_task(self._task_id, status="dispatching")
         log_event("task_started", task_id=self._task_id,
                   payload={"description": description,
@@ -468,6 +472,7 @@ class Coordinator:
         accepted_terminal = False
         _escalate_promote: bool = False
         _escalate_data: dict = {}
+        _complexity_redispatch_triggered: bool = False
 
         async for msg in agent.stream():
             if self._hard_stop_reason:
@@ -582,6 +587,19 @@ class Coordinator:
                           agent_id=agent_id, payload=msg.data)
                 if score is not None:
                     update_task(self._task_id, complexity_score=score)
+                threshold = self.config.complexity_redispatch_threshold
+                if (score is not None
+                        and score >= threshold
+                        and not self._complexity_redispatched):
+                    self._complexity_redispatched = True
+                    log_event("complexity_redispatch_requested",
+                              task_id=self._task_id, agent_id=agent_id,
+                              payload={"score": score, "threshold": threshold,
+                                       "original_task_preview":
+                                           (self._original_task or "")[:200]})
+                    _complexity_redispatch_triggered = True
+                    accepted_terminal = True
+                    break
 
             elif msg.kind == "tool_use":
                 # Log every tool invocation so the dashboard can show
@@ -698,6 +716,65 @@ class Coordinator:
                     final = (
                         f"[escalation promoted but dispatch/spawn failed: "
                         f"{new_kind}]\n\nPartial output:\n{partial_output}")
+
+        # ----- Complexity re-dispatch -----
+        # Agent reported a complexity score at or above the threshold.
+        # Re-run the dispatcher with the original task + accumulated partial
+        # output so the new topology has full context.  The instance-level
+        # _complexity_redispatched guard prevents infinite loops — once set
+        # it blocks any further re-dispatch for this Coordinator run.
+        if _complexity_redispatch_triggered and not final and not self._hard_stop_reason:
+            partial_output = agent.full_output
+            original_desc = self._original_task or ""
+            augmented = (
+                original_desc + "\n\nPartial output so far:\n" + partial_output
+                if partial_output else original_desc
+            )
+            log_event("complexity_redispatch_started",
+                      task_id=self._task_id, agent_id=agent_id,
+                      payload={"threshold": self.config.complexity_redispatch_threshold,
+                               "partial_output_preview": partial_output[:300]})
+            new_kind, new_data = await self._run_dispatcher(augmented)
+            log_event("complexity_redispatch_dispatched",
+                      task_id=self._task_id, agent_id=agent_id,
+                      payload={"new_decision": new_kind})
+            if new_kind == "fast_path":
+                final = new_data.get("answer", "")
+            else:
+                new_agent_id = None
+                if new_kind == "solo":
+                    role_name = new_data.get("role_name", "solo")
+                    if role_name != "creative_task_scout":
+                        self._dynamic_roles[role_name] = build_solo_role(
+                            role_name=role_name,
+                            system_prompt=new_data.get("system_prompt", ""),
+                            allowed_tools=new_data.get("allowed_tools", []),
+                            token_budget=new_data.get("token_budget", 80_000),
+                        )
+                    new_agent_id = await self._spawn_agent(
+                        role=role_name, prompt=augmented, depth=0,
+                        parent_agent_id=None,
+                    )
+                elif new_kind == "team":
+                    lead_cfg = new_data.get("lead", {})
+                    lead_role = lead_cfg.get("role_name", "lead")
+                    self._dynamic_roles[lead_role] = build_lead_role(
+                        role_name=lead_role,
+                        system_prompt=lead_cfg.get("system_prompt", ""),
+                        token_budget=lead_cfg.get("token_budget", 50_000),
+                        spawnable=new_data.get(
+                            "available_specialists", DEFAULT_LEAD_SPAWNABLE),
+                    )
+                    new_agent_id = await self._spawn_agent(
+                        role=lead_role, prompt=augmented, depth=0,
+                        parent_agent_id=None,
+                    )
+                if new_agent_id:
+                    final = await self._drive_agent(new_agent_id)
+                else:
+                    final = (
+                        f"[complexity redispatch failed: {new_kind}]"
+                        f"\n\nPartial output:\n{partial_output}")
 
         return final or agent.full_output
 
