@@ -36,13 +36,20 @@ import worktrees
 from store import (
     init_db, create_task, update_task, get_task, get_agent,
     create_agent, update_agent, list_agents_for_task,
-    log_event, recent_events,
+    log_event, recent_events, increment_task_tokens,
 )
 from roles import (
     get_role, can_spawn, build_lead_role, build_solo_role,
-    DEFAULT_LEAD_SPAWNABLE,
+    build_synth_role, DEFAULT_LEAD_SPAWNABLE,
 )
 from agent import Agent, AgentMessage
+
+
+# Safety net for any per-agent stream loop: kill agents that loop on
+# tools without progressing. A normal task uses 5-30 tool calls; loops
+# use 50+. Applied uniformly in _drive_agent, _run_dispatcher, the
+# monitor loop, and verification.run_verifier.
+TOOL_CALL_HARD_CAP = 60
 
 
 @dataclass
@@ -80,6 +87,14 @@ class _AdvisoryQueue:
         c = advisory.get("concern", "other")
         self.advisory_count_by_concern[c] = \
             self.advisory_count_by_concern.get(c, 0) + 1
+        # In SOLO the queue never drains (no spawn approvals), so the
+        # operator would otherwise never see advisories. Always echo to
+        # console; drain semantics are unchanged.
+        try:
+            print(f"[monitor] ADVISORY: {c} — "
+                  f"{advisory.get('recommendation','')}")
+        except Exception:
+            pass
 
     def drain(self) -> list[dict]:
         out = self.pending
@@ -228,6 +243,7 @@ class Coordinator:
         agent = self._active_agents[agent_id]
         decided = False
         decision = ("fast_path", {"answer": "[dispatcher returned no decision]"})
+        tool_call_count = 0
         async for msg in agent.stream():
             self._render_message(agent, msg)
             if msg.kind == "dispatch_fast_path":
@@ -248,6 +264,14 @@ class Coordinator:
                 log_event("tool_use", task_id=self._task_id, agent_id=agent_id,
                           payload={"name": msg.data.get("name"),
                                    "input": msg.data.get("input", {})})
+                tool_call_count += 1
+                if tool_call_count > TOOL_CALL_HARD_CAP:
+                    log_event("agent_killed_runaway", task_id=self._task_id,
+                              agent_id=agent_id,
+                              payload={"reason": f"dispatcher exceeded {TOOL_CALL_HARD_CAP} tool calls",
+                                       "tool_call_count": tool_call_count})
+                    await agent.kill()
+                    break
             elif msg.kind == "error":
                 log_event("dispatcher_error", task_id=self._task_id,
                           agent_id=agent_id,
@@ -267,6 +291,7 @@ class Coordinator:
 
         # Account for dispatcher tokens
         self._account_agent_tokens(agent)
+        self._active_agents.pop(agent_id, None)
         return decision
 
     # ============================================================
@@ -434,12 +459,7 @@ class Coordinator:
         final = ""
         spawn_results: list[tuple[str, str]] = []
         specialist_verdicts: dict[str, dict] = {}
-        # Safety net: kill agents that loop on tools without progressing.
-        # A normal SOLO task uses 5-30 tool calls. A loop uses 50+ all on
-        # the same Read. This cap is generous for real work but stops
-        # runaway loops we observed (agent re-reading after every edit).
         tool_call_count = 0
-        TOOL_CALL_HARD_CAP = 60
         accepted_terminal = False
 
         async for msg in agent.stream():
@@ -582,6 +602,10 @@ class Coordinator:
             await self._finish_accepted_agent(agent)
 
         self._account_agent_tokens(agent)
+        # Drop the agent from the live set — stream ended (terminal,
+        # killed, or hard_stop). Without this, _kill_all() iterates every
+        # dead agent at end of run. Synthesis re-spawn registers itself.
+        self._active_agents.pop(agent_id, None)
 
         if (not _is_synthesis_round
                 and spawn_results
@@ -631,13 +655,17 @@ class Coordinator:
         # In sandbox mode this would be useless (children's files live in
         # their own subdirs, which the synth can't see anyway).
         synth_role_name = original.role + "__synth"
-        synth_cfg = dict(self._dynamic_roles.get(original.role, {}))
-        if self.config.project_dir is not None:
-            synth_cfg["allowed_tools"] = ["Read", "Grep", "Glob"]
-        else:
-            synth_cfg["allowed_tools"] = []
-        synth_cfg["can_request_agents"] = []  # synth never spawns
-        self._dynamic_roles[synth_role_name] = synth_cfg
+        # Rebuild the synth role from the lead's stashed persona so the
+        # SPAWN protocol block is gone — otherwise the synth reads its
+        # own prompt, tries to spawn, and gets denied (looks stuck).
+        original_cfg = self._dynamic_roles.get(original.role, {})
+        persona = original_cfg.get("_persona_prompt", original_cfg.get("system_prompt", ""))
+        synth_tools = ["Read", "Grep", "Glob"] if self.config.project_dir is not None else []
+        self._dynamic_roles[synth_role_name] = build_synth_role(
+            role_name=synth_role_name,
+            persona_prompt=persona,
+            allowed_tools=synth_tools,
+        )
 
         verify_block = (
             "You also have Read/Grep/Glob tools — you may use them to "
@@ -775,7 +803,19 @@ class Coordinator:
 
                 m_agent = self._active_agents[monitor_id]
                 accepted_terminal = False
+                tool_call_count = 0
                 async for msg in m_agent.stream():
+                    if msg.kind == "tool_use":
+                        tool_call_count += 1
+                        if tool_call_count > TOOL_CALL_HARD_CAP:
+                            log_event("agent_killed_runaway",
+                                      task_id=self._task_id,
+                                      agent_id=monitor_id,
+                                      payload={"reason": f"monitor exceeded {TOOL_CALL_HARD_CAP} tool calls",
+                                               "tool_call_count": tool_call_count})
+                            await m_agent.kill()
+                            break
+                        continue
                     if msg.kind == "monitor_healthy":
                         log_event("monitor_healthy",
                                   task_id=self._task_id,
@@ -785,14 +825,12 @@ class Coordinator:
                         break
                     elif msg.kind == "monitor_advisory":
                         accepted_terminal = True
+                        # queue() prints to console — see _AdvisoryQueue.
                         self._advisories.queue(msg.data)
                         log_event("monitor_advisory",
                                   task_id=self._task_id,
                                   agent_id=monitor_id,
                                   payload=msg.data)
-                        print(f"[monitor] ADVISORY: "
-                              f"{msg.data.get('concern')} — "
-                              f"{msg.data.get('recommendation','')}")
                         break
                     elif msg.kind == "monitor_hard_stop":
                         accepted_terminal = True
@@ -812,6 +850,7 @@ class Coordinator:
                             print(f"[monitor] HARD_STOP: "
                                   f"{self._hard_stop_reason}")
                             await self._finish_accepted_agent(m_agent)
+                            self._active_agents.pop(monitor_id, None)
                             return
                         else:
                             # Downgrade to advisory — the monitor jumped
@@ -830,6 +869,7 @@ class Coordinator:
                 if accepted_terminal:
                     await self._finish_accepted_agent(m_agent)
                 self._account_agent_tokens(m_agent)
+                self._active_agents.pop(monitor_id, None)
 
                 await asyncio.sleep(self.config.monitor_interval)
             except asyncio.CancelledError:
@@ -842,7 +882,7 @@ class Coordinator:
     def _build_monitor_snapshot(self) -> dict:
         task = get_task(self._task_id)
         agents = list_agents_for_task(self._task_id)
-        events = recent_events(self._task_id, limit=15)
+        events = recent_events(self._task_id, limit=100)
         return {
             "task_description": task["description"],
             "elapsed_seconds": time.time() - task["created_at"],
@@ -881,22 +921,23 @@ class Coordinator:
         used = max(0, int(agent.tokens_used or 0))
         already = self._accounted_tokens.get(agent.agent_id, 0)
         delta = used - already
-        if delta <= 0:
-            update_agent(agent.agent_id, tokens_used=used)
-            return
+        # update_agent is writer-unique per agent so a plain write is fine.
         update_agent(agent.agent_id, tokens_used=used)
-        task = get_task(self._task_id)
-        if task:
-            update_task(self._task_id,
-                        tokens_used=task["tokens_used"] + delta)
+        if delta <= 0:
+            return
+        # Atomic UPDATE — concurrent SPAWN_BATCH siblings would otherwise
+        # read the same baseline and clobber each other's increments.
+        if self._task_id:
+            increment_task_tokens(self._task_id, delta)
         self._accounted_tokens[agent.agent_id] = used
 
     async def _kill_all(self) -> None:
-        for agent in list(self._active_agents.values()):
+        for aid, agent in list(self._active_agents.items()):
             try:
                 await agent.kill()
             except Exception:
                 pass
+            self._active_agents.pop(aid, None)
 
     def _stdout_prefers_ascii(self) -> bool:
         encoding = getattr(sys.stdout, "encoding", None) or ""

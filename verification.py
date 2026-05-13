@@ -51,11 +51,10 @@ def build_verifier_prompt(original_task: str, worker_result: str) -> str:
         "=== WORKER'S TASK_COMPLETE SUMMARY ===\n"
         f"{worker_result[:3000]}\n\n"
         "Now verify per the protocol. On Windows, use native commands: "
-        "prefer C:\\msys64\\mingw64\\bin\\python.exe or py for Python, "
-        "PowerShell-native commands, direct HTTP checks, and git diff "
-        "--check. Do not run literal bash -lc, explore for bash/sh "
-        "paths, or loop over shell discovery; if a direct native check "
-        "fails, emit VERIFY_FAIL with its output. Output exactly ONE of "
+        "py for Python, PowerShell-native commands, direct HTTP checks, "
+        "and git diff --check. Do not run literal bash -lc, explore for "
+        "bash/sh paths, or loop over shell discovery; if a direct native "
+        "check fails, emit VERIFY_FAIL with its output. Output exactly ONE of "
         "VERIFY_PASS: {...} or "
         "VERIFY_FAIL: {...} as specified."
     )
@@ -130,6 +129,10 @@ async def run_verifier(
     agent = coord._active_agents[verifier_id]
     verdict_line = ""
     accepted_terminal = False
+    tool_call_count = 0
+    # Lift coordinator's tool-call hard cap so the verifier can't grind
+    # tokens in a loop either. Same constant, same enforcement model.
+    from coordinator import TOOL_CALL_HARD_CAP
     async for msg in agent.stream():
         coord._render_message(agent, msg)
         if msg.kind == "verify_pass":
@@ -154,9 +157,18 @@ async def run_verifier(
                       agent_id=verifier_id,
                       payload={"name": msg.data.get("name"),
                                "input": msg.data.get("input", {})})
+            tool_call_count += 1
+            if tool_call_count > TOOL_CALL_HARD_CAP:
+                log_event("agent_killed_runaway", task_id=coord._task_id,
+                          agent_id=verifier_id,
+                          payload={"reason": f"verifier exceeded {TOOL_CALL_HARD_CAP} tool calls",
+                                   "tool_call_count": tool_call_count})
+                await agent.kill()
+                break
     if accepted_terminal:
         await coord._finish_accepted_agent(agent)
     coord._account_agent_tokens(agent)
+    coord._active_agents.pop(verifier_id, None)
     if not verdict_line:
         verdict_line = ("[Verifier: NO VERDICT] verifier exited without "
                         "emitting VERIFY_PASS or VERIFY_FAIL")
