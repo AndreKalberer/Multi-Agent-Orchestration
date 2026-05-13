@@ -207,7 +207,7 @@ def main() -> int:
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{args.host}:{args.port}/"
-    print(f"orchestrator viewer â†’ {url}")
+    print(f"orchestrator viewer → {url}")
     print("ctrl-c to stop")
     try:
         httpd.serve_forever()

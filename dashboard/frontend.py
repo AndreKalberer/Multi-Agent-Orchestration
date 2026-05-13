@@ -586,27 +586,27 @@ INDEX_HTML = r"""<!doctype html>
   }
   /* per-kind accents */
   .event.k-tool .icon { color: var(--accent-2, #c8a2ff); }
-  .event.k-tool .icon::before { content: "âš™"; }
+  .event.k-tool .icon::before { content: "⚙"; }
   .event.k-tool .kind { color: var(--fg); font-weight: 500; }
   .event.k-tool .target { color: var(--fg-mid); font-family: var(--mono); font-size: 11px; margin-left: 8px; }
   .event.k-spawn .icon, .event.k-spawn .kind { color: var(--accent); }
-  .event.k-spawn .icon::before { content: "â†³"; }
-  .event.k-spawn-batch .icon::before { content: "â‡‰"; }
+  .event.k-spawn .icon::before { content: "↳"; }
+  .event.k-spawn-batch .icon::before { content: "⇉"; }
   .event.k-output .icon::before { content: "Â·"; }
   .event.k-complete .icon { color: var(--ok); }
-  .event.k-complete .icon::before { content: "âœ“"; }
+  .event.k-complete .icon::before { content: "✓"; }
   .event.k-error { border-left-color: var(--err); }
   .event.k-error .icon, .event.k-error .kind { color: var(--err); }
-  .event.k-error .icon::before { content: "âœ—"; }
+  .event.k-error .icon::before { content: "✗"; }
   .event.k-warn { border-left-color: var(--warn); }
   .event.k-warn .icon, .event.k-warn .kind { color: var(--warn); }
   .event.k-warn .icon::before { content: "!"; }
-  .event.k-system .icon::before { content: "â—‹"; }
+  .event.k-system .icon::before { content: "○"; }
   .event.k-done { border-left-color: var(--ok); }
   .event.k-done .icon, .event.k-done .kind { color: var(--ok); }
-  .event.k-done .icon::before { content: "â—"; }
+  .event.k-done .icon::before { content: "●"; }
   .event.k-start .icon { color: var(--accent); }
-  .event.k-start .icon::before { content: "â–¸"; }
+  .event.k-start .icon::before { content: "▸"; }
 
   /* final result */
   .result {
