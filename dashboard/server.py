@@ -7,7 +7,7 @@ Run from the repo root:
 
 The dashboard polls SQLite (logs/orchestrator.db) and renders the live
 state of running and past tasks. New tasks can be submitted from the UI
-(POST /api/run) — the server spawns run.py as a detached subprocess; the
+(POST /api/run). The server spawns run.py as a detached subprocess; the
 new task appears in the polling cycle once it writes its first row.
 
 Design notes:
@@ -16,10 +16,8 @@ Design notes:
   The subprocess inherits the dashboard's env, so PYTHONUTF8 /
   WORKSPACE_ROOT / TOKEN_BUDGET / AGENT_SLOTS / MAX_DEPTH set when
   starting dashboard.py also apply to launched runs.
-- The HTML page polls /api/tasks and /api/task/<id>/events?since=<ts>
-  every ~1.5s. Events are appended to the on-screen log; agents and task
-  header are re-rendered each tick. Cheap because SQLite supports
-  concurrent readers (WAL mode is on, set by store.py).
+- The HTML page polls SQLite-backed JSON endpoints. SQLite supports
+  concurrent readers because WAL mode is enabled by store.py.
 """
 import argparse
 import json
@@ -29,24 +27,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-
-from dashboard.store import (
-    DB_PATH, get_events, get_ideas_log, get_task_summary, list_tasks,
-)
-from dashboard.runtime import (
-    SCOUT_PROMPT, _AUTONOMY_LOCK, _AUTONOMY_STATE, _AUTONOMY_STOP,
-    _autonomy_loop, launch_run,
-)
 from dashboard.frontend import INDEX_HTML
+from dashboard.runtime import (
+    SCOUT_PROMPT,
+    _AUTONOMY_LOCK,
+    _AUTONOMY_STATE,
+    _AUTONOMY_STOP,
+    _autonomy_loop,
+    launch_run,
+)
+from dashboard.store import (
+    DB_PATH,
+    get_dashboard_summary,
+    get_events,
+    get_ideas_log,
+    get_task_summary,
+    list_tasks,
+)
+from launch_safety import git_safety_check
 
-
-# ============================================================================
-# HTTP handler
-# ============================================================================
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        # Quieter: skip per-request console logging
+        # Quieter: skip per-request console logging.
         pass
 
     def _send(self, status: int, body: bytes, ctype: str) -> None:
@@ -80,6 +83,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({
                 "repo_dir": str(Path(__file__).resolve().parent.parent),
             })
+            return
+
+        if path == "/api/dashboard/summary":
+            self._send_json(get_dashboard_summary())
             return
 
         if path == "/api/autonomy/status":
@@ -121,45 +128,79 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except json.JSONDecodeError:
-            self._send(400, b'{"error":"invalid json"}',
-                       "application/json; charset=utf-8")
+            self._send(
+                400,
+                b'{"error":"invalid json"}',
+                "application/json; charset=utf-8",
+            )
             return
 
         if url.path == "/api/autonomy/start":
             with _AUTONOMY_LOCK:
                 if _AUTONOMY_STATE["running"]:
-                    self._send_json({"ok": False,
-                                     "error": "autonomy loop already running"})
+                    self._send_json({
+                        "ok": False,
+                        "error": "autonomy loop already running",
+                    })
                     return
             project_dir = (body.get("project_dir") or "").strip()
             if not project_dir:
-                self._send_json({"ok": False,
-                                 "error": "project_dir required for autonomy"})
+                self._send_json({
+                    "ok": False,
+                    "error": "project_dir required for autonomy",
+                })
                 return
-            if not Path(project_dir).expanduser().resolve().is_dir():
-                self._send_json({"ok": False,
-                                 "error": f"project_dir does not exist: {project_dir}"})
+            resolved_project_dir = Path(project_dir).expanduser().resolve()
+            if not resolved_project_dir.is_dir():
+                self._send_json({
+                    "ok": False,
+                    "error": f"project_dir does not exist: {project_dir}",
+                })
+                return
+            safety = git_safety_check(resolved_project_dir)
+            if not safety["safe"]:
+                detail = safety["detail"]
+                if safety.get("kind") == "dirty":
+                    detail = (
+                        detail.replace(", or override", "")
+                        + " before starting autonomy"
+                    )
+                self._send_json({
+                    "ok": False,
+                    "error": detail,
+                    "kind": safety["kind"],
+                    "blocking": True,
+                })
                 return
             try:
                 max_iter = max(1, min(50, int(body.get("max_iterations", 5))))
-                interval_sec = max(10, min(600, int(body.get("interval_seconds", 30))))
+                interval_sec = max(
+                    10,
+                    min(600, int(body.get("interval_seconds", 30))),
+                )
             except (TypeError, ValueError):
-                self._send_json({"ok": False,
-                                 "error": "max_iterations and interval_seconds must be integers"})
+                self._send_json({
+                    "ok": False,
+                    "error": "max_iterations and interval_seconds must be integers",
+                })
                 return
             auto_commit = bool(body.get("auto_commit", False))
             engine = (body.get("engine") or "").strip()
             t = threading.Thread(
                 target=_autonomy_loop,
-                args=(project_dir, max_iter, interval_sec, auto_commit, engine),
+                args=(str(resolved_project_dir), max_iter, interval_sec,
+                      auto_commit, engine),
                 daemon=True,
                 name="autonomy-loop",
             )
             t.start()
-            self._send_json({"ok": True, "max_iterations": max_iter,
-                             "interval_seconds": interval_sec,
-                             "auto_commit": auto_commit,
-                             "engine": engine or "(per-role default)"})
+            self._send_json({
+                "ok": True,
+                "max_iterations": max_iter,
+                "interval_seconds": interval_sec,
+                "auto_commit": auto_commit,
+                "engine": engine or "(per-role default)",
+            })
             return
 
         if url.path == "/api/autonomy/stop":
@@ -172,9 +213,13 @@ class Handler(BaseHTTPRequestHandler):
             if not project_dir:
                 project_dir = str(Path(__file__).resolve().parent.parent)
             engine = (body.get("engine") or "codex").strip() or "codex"
-            self._send_json(launch_run(SCOUT_PROMPT, project_dir=project_dir,
-                                       force=False, auto_commit=False,
-                                       engine=engine))
+            self._send_json(launch_run(
+                SCOUT_PROMPT,
+                project_dir=project_dir,
+                force=False,
+                auto_commit=False,
+                engine=engine,
+            ))
             return
 
         if url.path != "/api/run":
@@ -183,17 +228,24 @@ class Handler(BaseHTTPRequestHandler):
 
         description = (body.get("description") or "").strip()
         if not description:
-            self._send(400, b'{"error":"description required"}',
-                       "application/json; charset=utf-8")
+            self._send(
+                400,
+                b'{"error":"description required"}',
+                "application/json; charset=utf-8",
+            )
             return
 
         project_dir = (body.get("project_dir") or "").strip()
         force = bool(body.get("force"))
         auto_commit = bool(body.get("auto_commit"))
         engine = (body.get("engine") or "").strip()
-        self._send_json(launch_run(description, project_dir=project_dir,
-                                   force=force, auto_commit=auto_commit,
-                                   engine=engine))
+        self._send_json(launch_run(
+            description,
+            project_dir=project_dir,
+            force=force,
+            auto_commit=auto_commit,
+            engine=engine,
+        ))
 
 
 def main() -> int:
@@ -203,11 +255,11 @@ def main() -> int:
     args = p.parse_args()
 
     if not DB_PATH.exists():
-        print(f"note: {DB_PATH} does not exist yet — run a task first via run.py")
+        print(f"note: {DB_PATH} does not exist yet - run a task first via run.py")
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{args.host}:{args.port}/"
-    print(f"orchestrator viewer → {url}")
+    print(f"orchestrator viewer -> {url}")
     print("ctrl-c to stop")
     try:
         httpd.serve_forever()
