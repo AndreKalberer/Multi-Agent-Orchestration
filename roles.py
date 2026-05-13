@@ -15,7 +15,6 @@ Key fields:
 - model: claude alias (sonnet/haiku/opus) or specific model name
          (e.g. "claude-sonnet-4-6", "gpt-5", etc.). For codex, claude
          aliases are skipped — pass an OpenAI/codex model name or omit.
-- default_token_budget: token allocation when this role runs
 
 The big design shift: there is no hardcoded "CEO" anymore. The dispatcher
 runs first, looks at the task, and decides the topology. It can:
@@ -110,7 +109,6 @@ job is to decide who does the work, not to start the work yourself.""",
         "allowed_tools": [],
         "can_request_agents": [],  # dispatcher does not spawn — it decides
         "model": "sonnet",
-        "default_token_budget": 15_000,
     },
 
     # ========================================================================
@@ -154,7 +152,6 @@ operator is watching the logs and can override.""",
         "allowed_tools": [],  # monitor reads from event log, not from disk
         "can_request_agents": [],
         "model": "haiku",   # cheap and fast — runs every few minutes
-        "default_token_budget": 20_000,  # accumulated across many checks
     },
 
     # ========================================================================
@@ -175,7 +172,6 @@ Keep plans tight. Prefer 3-7 steps.""",
         "allowed_tools": ["Read"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 30_000,
     },
 
     "thinker_inverter": {
@@ -208,7 +204,6 @@ Keep it under 400 words.""",
         "allowed_tools": ["Read"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 25_000,
     },
 
     "thinker_analogist": {
@@ -241,7 +236,6 @@ Keep it under 400 words.""",
         "allowed_tools": ["Read"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 25_000,
     },
 
     "researcher": {
@@ -251,7 +245,6 @@ Output a concise findings summary with sources.""",
         "allowed_tools": ["Read", "Grep", "Glob", "WebSearch", "WebFetch"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 80_000,
     },
 
     "coder": {
@@ -263,7 +256,6 @@ Always run tests if a test command is in scope. Report what you changed.""",
         "allowed_tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 150_000,
     },
 
     "reviewer": {
@@ -273,7 +265,6 @@ read-only access only. Output a numbered list of findings, severity-tagged.""",
         "allowed_tools": ["Read", "Grep", "Glob"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 60_000,
     },
 
     "writer": {
@@ -282,7 +273,6 @@ Clear, direct, no fluff.""",
         "allowed_tools": ["Read", "Write"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 40_000,
     },
 
     # =========================================================================
@@ -300,7 +290,6 @@ Keep it short.""",
         "allowed_tools": [],   # → codex runs with --sandbox read-only
         "can_request_agents": [],
         "engine": "codex",
-        "default_token_budget": 20_000,
     },
 
     # =========================================================================
@@ -353,7 +342,6 @@ When done writing the file, emit exactly:
         "allowed_tools": ["Read", "Grep", "Glob", "Write", "Bash"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 40_000,
     },
 
     "creative_task_scout": {
@@ -393,7 +381,6 @@ When done writing the file, emit exactly:
         "can_request_agents": [],
         "engine": "codex",
         "model": "sonnet",
-        "default_token_budget": 45_000,
     },
 
     # =========================================================================
@@ -450,8 +437,8 @@ runtime measurement, that ALONE is a strong signal the fix may not
 actually work. Run the meaningful check yourself.
 
 On Windows, use native execution instead of probing for Unix shells:
-  - Prefer `C:\\msys64\\mingw64\\bin\\python.exe` when present, otherwise `py`
-    for Python checks.
+  - Use `py` for Python checks (Windows Python launcher). On non-Windows
+    hosts, `python3` is fine.
   - Use PowerShell-native commands (`Get-Content`, `Select-String`,
     `Invoke-WebRequest`, `Test-Path`) instead of bash/sh discovery loops.
   - For web apps, prefer direct HTTP checks such as
@@ -475,7 +462,6 @@ runtime check is ambiguous.""",
         "allowed_tools": ["Read", "Grep", "Glob", "Bash"],
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": 30_000,
     },
 }
 
@@ -528,7 +514,31 @@ def build_lead_role(
         "allowed_tools": [],
         "can_request_agents": spawnable_list,
         "model": "sonnet",
-        "default_token_budget": token_budget,
+        "_dynamic": True,
+        "_role_name": role_name,
+        # Persona stash so build_synth_role can rebuild WITHOUT the
+        # spawn protocol block (synth must not try to spawn more agents).
+        "_persona_prompt": system_prompt,
+        "_spawnable": spawnable_list,
+    }
+
+
+def build_synth_role(
+    role_name: str,
+    persona_prompt: str,
+    allowed_tools: list[str],
+) -> dict:
+    """Build the synthesis-pass role for a lead.
+
+    Reuses the lead's persona but DROPS the SPAWN protocol block — the
+    synth turn must aggregate children outputs, not spawn more agents.
+    `allowed_tools` is the synth's tool set (typically Read/Grep/Glob in
+    project_dir mode, [] in sandbox mode)."""
+    return {
+        "system_prompt": persona_prompt + "\n\n" + _SYNTH_PROTOCOL_BLOCK,
+        "allowed_tools": allowed_tools,
+        "can_request_agents": [],
+        "model": "sonnet",
         "_dynamic": True,
         "_role_name": role_name,
     }
@@ -547,7 +557,6 @@ def build_solo_role(
         "allowed_tools": allowed_tools,
         "can_request_agents": [],
         "model": "sonnet",
-        "default_token_budget": token_budget,
         "_dynamic": True,
         "_role_name": role_name,
     }
@@ -618,4 +627,19 @@ When done:
 
 If the task turns out to be much bigger than expected and you need help:
   ESCALATE: {"reason": "...", "suggested_topology": "team"}
+"""
+
+_SYNTH_PROTOCOL_BLOCK = """\
+--- SYNTHESIS PASS ---
+Your specialists have already finished. You will NOT spawn more agents.
+You will NOT emit SPAWN_REQUEST or SPAWN_BATCH. The coordinator will
+deny any such request and the user will see nothing useful.
+
+Your only job NOW: read the specialists' outputs you were given,
+produce a single coherent final answer for the user describing ONLY
+what the specialists actually said they produced. Do not invent or
+infer work that wasn't explicitly reported.
+
+End your reply with exactly:
+  TASK_COMPLETE: <your synthesis>
 """

@@ -5,13 +5,19 @@ from coordinator import Coordinator
 from roles import get_role
 
 
-EXPECTED_PYTHON = r"C:\msys64\mingw64\bin\python.exe"
+EXPECTED_PYTHON_HINT = "`py` for Python checks"
 
 
 class TestVerifierWindowsGuidance(unittest.TestCase):
 
     def assert_windows_guidance(self, prompt):
-        self.assertIn(EXPECTED_PYTHON, prompt)
+        # Either the verifier role prompt (long form) or the
+        # build_verifier_prompt summary (short form) must recommend `py`.
+        self.assertTrue(
+            EXPECTED_PYTHON_HINT in prompt or 'py for Python' in prompt,
+            'no `py` recommendation in prompt',
+        )
+        self.assertNotIn(r'C:\msys64', prompt)
         self.assertNotIn("\b", prompt)
         self.assertIn("git diff --check", prompt)
         self.assertIn("PowerShell-native commands", prompt)

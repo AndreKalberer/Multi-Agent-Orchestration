@@ -130,6 +130,21 @@ def get_task(task_id: str) -> Optional[dict]:
         return dict(row) if row else None
 
 
+def increment_task_tokens(task_id: str, delta: int) -> None:
+    """Atomic read-modify-write on tasks.tokens_used.
+
+    The previous flow (get_task -> update_task) lost deltas under
+    asyncio.gather (SPAWN_BATCH) because two coroutines could read the
+    same baseline before either wrote. Doing the addition in SQL
+    serializes it inside the per-connection write lock."""
+    with conn() as c:
+        c.execute(
+            "UPDATE tasks SET tokens_used = tokens_used + ?, updated_at = ? "
+            "WHERE id = ?",
+            (delta, time.time(), task_id),
+        )
+
+
 def create_agent(
     task_id: str,
     role: str,
