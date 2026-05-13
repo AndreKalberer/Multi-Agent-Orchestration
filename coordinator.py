@@ -445,7 +445,8 @@ class Coordinator:
     # Driving an agent — consume its stream, handle protocol
     # ============================================================
     async def _drive_agent(self, agent_id: str,
-                           _is_synthesis_round: bool = False) -> str:
+                           _is_synthesis_round: bool = False,
+                           _escalation_round: bool = False) -> str:
         """Consume an agent's protocol stream and return its final output.
 
         If the agent is a lead that spawned children but didn't emit
@@ -454,6 +455,10 @@ class Coordinator:
         with the children's outputs so it can synthesize a final answer.
         `_is_synthesis_round` prevents infinite loops — the synthesis
         re-spawn is itself a non-synthesizing run.
+
+        `_escalation_round` marks that this call is already the result of
+        an ESCALATE auto-promotion; nested escalations fall through to the
+        partial-output path rather than recursing.
         """
         agent = self._active_agents[agent_id]
         final = ""
@@ -461,6 +466,8 @@ class Coordinator:
         specialist_verdicts: dict[str, dict] = {}
         tool_call_count = 0
         accepted_terminal = False
+        _escalate_promote: bool = False
+        _escalate_data: dict = {}
 
         async for msg in agent.stream():
             if self._hard_stop_reason:
@@ -551,11 +558,14 @@ class Coordinator:
                           payload={"count": len(batch)})
 
             elif msg.kind == "escalate":
-                # A solo agent realized the task is bigger. Log and stop —
-                # the user can re-run with a hint, or we add auto-promotion
-                # in a later step.
                 log_event("escalate_request", task_id=self._task_id,
                           agent_id=agent_id, payload=msg.data)
+                if (msg.data.get("suggested_topology") == "team"
+                        and not _escalation_round):
+                    _escalate_promote = True
+                    _escalate_data = msg.data
+                    accepted_terminal = True
+                    break
                 final = (f"[escalation requested: {msg.data.get('reason','')}] "
                          f"\n\nPartial output:\n{agent.full_output}")
                 accepted_terminal = True
@@ -630,6 +640,64 @@ class Coordinator:
             synth_result = await self._synthesize_lead(agent, spawn_results)
             if synth_result:
                 final = synth_result
+
+        # ----- ESCALATE auto-promotion -----
+        # Solo agent requested TEAM upgrade: re-run the dispatcher with the
+        # original task plus partial output, then continue on the new path.
+        if _escalate_promote and not final and not self._hard_stop_reason:
+            partial_output = agent.full_output
+            task_rec = get_task(self._task_id)
+            original_desc = task_rec["description"] if task_rec else ""
+            augmented = (
+                original_desc + "\n\nPartial output so far:\n" + partial_output
+                if partial_output else original_desc
+            )
+            log_event("escalate_auto_promotion_started",
+                      task_id=self._task_id, agent_id=agent_id,
+                      payload={"reason": _escalate_data.get("reason", ""),
+                               "partial_output_preview": partial_output[:300]})
+            new_kind, new_data = await self._run_dispatcher(augmented)
+            log_event("escalate_auto_promotion_dispatched",
+                      task_id=self._task_id, agent_id=agent_id,
+                      payload={"new_decision": new_kind})
+            if new_kind == "fast_path":
+                final = new_data.get("answer", "")
+            else:
+                new_agent_id = None
+                if new_kind == "solo":
+                    role_name = new_data.get("role_name", "solo")
+                    if role_name != "creative_task_scout":
+                        self._dynamic_roles[role_name] = build_solo_role(
+                            role_name=role_name,
+                            system_prompt=new_data.get("system_prompt", ""),
+                            allowed_tools=new_data.get("allowed_tools", []),
+                            token_budget=new_data.get("token_budget", 80_000),
+                        )
+                    new_agent_id = await self._spawn_agent(
+                        role=role_name, prompt=augmented, depth=0,
+                        parent_agent_id=None,
+                    )
+                elif new_kind == "team":
+                    lead_cfg = new_data.get("lead", {})
+                    lead_role = lead_cfg.get("role_name", "lead")
+                    self._dynamic_roles[lead_role] = build_lead_role(
+                        role_name=lead_role,
+                        system_prompt=lead_cfg.get("system_prompt", ""),
+                        token_budget=lead_cfg.get("token_budget", 50_000),
+                        spawnable=new_data.get(
+                            "available_specialists", DEFAULT_LEAD_SPAWNABLE),
+                    )
+                    new_agent_id = await self._spawn_agent(
+                        role=lead_role, prompt=augmented, depth=0,
+                        parent_agent_id=None,
+                    )
+                if new_agent_id:
+                    final = await self._drive_agent(
+                        new_agent_id, _escalation_round=True)
+                else:
+                    final = (
+                        f"[escalation promoted but dispatch/spawn failed: "
+                        f"{new_kind}]\n\nPartial output:\n{partial_output}")
 
         return final or agent.full_output
 
