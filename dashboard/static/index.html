@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orchestrator dashboard</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <span class="brand"><span class="brand-dot"></span>Agent Manager</span>
+  <span class="view-title" id="view-title">Overview</span>
+  <span class="header-spacer"></span>
+  <div class="header-kpis" id="header-kpis"></div>
+</header>
+<div class="app">
+  <nav class="rail" id="rail" aria-label="Dashboard views"></nav>
+  <main id="view-root">
+    <div class="empty">Loading dashboard...</div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

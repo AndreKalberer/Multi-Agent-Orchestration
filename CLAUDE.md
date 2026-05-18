@@ -24,9 +24,16 @@ those decisions without engaging with the reasoning recorded there.
 
 ## Current top-of-stack work
 
-See `CONTEXT.md` "12-item issue list." Items 1–4 are the active work:
-verify Claude Code CLI integration against the current docs and a real
-local run. Don't jump ahead to features until 1–4 are resolved.
+Items 1–4 of `CONTEXT.md` "12-item issue list" are closed (Claude Code
+CLI integration verified end-to-end). Top-of-stack is now the Phase 0
+work in the project plan: monitor exception fix, worktree-cleanup
+partial-failure handling, dashboard autonomy start race, protocol-error
+emission on invalid JSON after a known marker, and the documentation
+truthfulness pass. See the plan file outside the repo for full context.
+
+If you are picking this up cold and want the shortest path to a usable
+sense of "what works today," read `STATE.md` first, then `CONTEXT.md`,
+then `DECISIONS.md`.
 
 ## Code conventions
 

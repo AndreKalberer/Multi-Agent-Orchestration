@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
+import agent_driver
 from agent import AgentMessage
 from coordinator import Coordinator, CoordinatorConfig
 
@@ -25,12 +26,12 @@ class TestCoordinatorCompletion(unittest.TestCase):
         coord._active_agents["agent_complete"] = HangingAfterCompleteAgent()
 
         with (
-            patch("coordinator.update_agent", lambda *args, **kwargs: None),
-            patch("coordinator.get_task", return_value={"tokens_used": 0}),
-            patch("coordinator.update_task", lambda *args, **kwargs: None),
+            patch("agent_driver.update_task", lambda *args, **kwargs: None),
+            patch("agent_driver.log_event", lambda *args, **kwargs: None),
             patch.object(coord, "_render_message", lambda *args, **kwargs: None),
         ):
-            result = asyncio.run(coord._drive_agent("agent_complete"))
+            result = asyncio.run(
+                agent_driver.drive_agent(coord, "agent_complete"))
 
         self.assertEqual(result, "finished")
 

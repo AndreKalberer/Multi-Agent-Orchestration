@@ -183,70 +183,105 @@ def _autonomy_loop(project_dir: str, max_iter: int, interval_sec: int,
                 if _AUTONOMY_STATE["completed"] >= max_iter:
                     break
 
-            # Refill the queue if empty
-            ideas = _read_ideas_queue(project_dir)
-            if not ideas:
-                _set_autonomy(last_status="scouting")
-                existing = list_tasks()
-                mrb = existing[0]["id"] if existing else None
-                # Scout doesn't auto_commit (it writes to gitignored
-                # logs/ideas.md and we don't want commit churn anyway).
-                # Keep the normal dirty-repo safety check: the prompt asks
-                # for logs/ideas.md only, but the agent still has write tools.
-                res = launch_run(SCOUT_PROMPT, project_dir=project_dir,
-                                 force=False, auto_commit=False,
-                                 engine=engine)
-                if not res.get("ok"):
-                    _set_autonomy(last_error=res.get("error", "scout launch failed"),
-                                  last_status="scout_failed")
-                    if _AUTONOMY_STOP.wait(timeout=30):
-                        break
-                    continue
-                tid, status = _wait_for_task_completion(
-                    mrb, launch_id=res.get("launch_id"))
-                _set_autonomy(last_task_id=tid, last_status=f"scout:{status}")
-                ideas = _read_ideas_queue(project_dir)
-                if not ideas:
-                    _set_autonomy(last_error="scout produced no ideas; stopping",
-                                  last_status="empty_queue")
-                    break  # nothing to do
-
-            # Pop the next idea
-            task_text = ideas[0]
-            _set_autonomy(last_status="launching")
-
-            existing = list_tasks()
-            most_recent_before = existing[0]["id"] if existing else None
-            res = launch_run(task_text, project_dir=project_dir,
-                             force=False, auto_commit=auto_commit,
-                             engine=engine)
-            if not res.get("ok"):
-                _set_autonomy(last_error=res.get("error", "launch failed"),
-                              last_status="launch_failed")
-                if _AUTONOMY_STOP.wait(timeout=30):
+            try:
+                should_stop = _autonomy_iteration(
+                    project_dir=project_dir, max_iter=max_iter,
+                    interval_sec=interval_sec,
+                    auto_commit=auto_commit, engine=engine,
+                )
+            except Exception as e:
+                # One iteration crashing should not kill the whole
+                # autonomy run. Record loudly, back off, continue. The
+                # bare-except is intentional and limited to Exception
+                # (KeyboardInterrupt still propagates).
+                import traceback as _tb
+                _set_autonomy(
+                    last_error=f"iteration crashed: {e!r}",
+                    last_status="iteration_error",
+                )
+                _tb.print_exc()
+                if _AUTONOMY_STOP.wait(timeout=interval_sec):
                     break
                 continue
 
-            new_tid, final_status = _wait_for_task_completion(
-                most_recent_before, launch_id=res.get("launch_id"))
-            if new_tid is None:
-                _set_autonomy(last_error="task never appeared in DB",
-                              last_status="orphan?")
-                continue
-
-            _set_autonomy(last_task_id=new_tid)
-
-            # Mark the idea attempted with the outcome label
-            _mark_idea_attempted(project_dir, task_text, final_status or "timeout")
-
-            with _AUTONOMY_LOCK:
-                _AUTONOMY_STATE["completed"] += 1
-                _AUTONOMY_STATE["last_status"] = final_status or "timeout"
-
+            if should_stop:
+                break
             if _AUTONOMY_STOP.wait(timeout=interval_sec):
                 break
     finally:
         _set_autonomy(running=False)
+
+
+def _autonomy_iteration(*, project_dir: str, max_iter: int,
+                        interval_sec: int, auto_commit: bool,
+                        engine: str) -> bool:
+    """One iteration of the autonomy loop. Returns True iff the outer
+    loop should stop (e.g. scout produced no ideas — no point cycling).
+
+    Extracted so the outer loop can wrap it in a per-iteration
+    try/except. Pre-Phase-1g behaviour was inline inside `_autonomy_loop`
+    with a single outer try/finally, which meant a transient exception
+    in any of the launch/wait/mark helpers killed the whole run.
+    """
+    # Refill the queue if empty
+    ideas = _read_ideas_queue(project_dir)
+    if not ideas:
+        _set_autonomy(last_status="scouting")
+        existing = list_tasks()
+        mrb = existing[0]["id"] if existing else None
+        # Scout doesn't auto_commit (it writes to gitignored
+        # logs/ideas.md and we don't want commit churn anyway).
+        # Keep the normal dirty-repo safety check: the prompt asks
+        # for logs/ideas.md only, but the agent still has write tools.
+        res = launch_run(SCOUT_PROMPT, project_dir=project_dir,
+                         force=False, auto_commit=False,
+                         engine=engine)
+        if not res.get("ok"):
+            _set_autonomy(last_error=res.get("error", "scout launch failed"),
+                          last_status="scout_failed")
+            # Backoff handled by the outer loop's wait — return so the
+            # outer loop sleeps and checks STOP.
+            return False
+        tid, status = _wait_for_task_completion(
+            mrb, launch_id=res.get("launch_id"))
+        _set_autonomy(last_task_id=tid, last_status=f"scout:{status}")
+        ideas = _read_ideas_queue(project_dir)
+        if not ideas:
+            _set_autonomy(last_error="scout produced no ideas; stopping",
+                          last_status="empty_queue")
+            return True  # nothing to do — stop the outer loop
+
+    # Pop the next idea
+    task_text = ideas[0]
+    _set_autonomy(last_status="launching")
+
+    existing = list_tasks()
+    most_recent_before = existing[0]["id"] if existing else None
+    res = launch_run(task_text, project_dir=project_dir,
+                     force=False, auto_commit=auto_commit,
+                     engine=engine)
+    if not res.get("ok"):
+        _set_autonomy(last_error=res.get("error", "launch failed"),
+                      last_status="launch_failed")
+        return False
+
+    new_tid, final_status = _wait_for_task_completion(
+        most_recent_before, launch_id=res.get("launch_id"))
+    if new_tid is None:
+        _set_autonomy(last_error="task never appeared in DB",
+                      last_status="orphan?")
+        return False
+
+    _set_autonomy(last_task_id=new_tid)
+
+    # Mark the idea attempted with the outcome label
+    _mark_idea_attempted(project_dir, task_text, final_status or "timeout")
+
+    with _AUTONOMY_LOCK:
+        _AUTONOMY_STATE["completed"] += 1
+        _AUTONOMY_STATE["last_status"] = final_status or "timeout"
+
+    return False
 
 
 def launch_run(description: str, project_dir: str = "",
@@ -346,3 +381,80 @@ def launch_run(description: str, project_dir: str = "",
     if safety:
         out["safety"] = safety
     return out
+
+
+# ============================================================
+# Scheduler worker (Phase 3f) — fires due schedules in the
+# background. One thread for the whole process; survives iteration
+# crashes the same way the autonomy loop does.
+# ============================================================
+_SCHEDULER_THREAD = None  # threading.Thread or None
+_SCHEDULER_STOP = threading.Event()
+_SCHEDULER_TICK_SEC = 30.0
+
+
+def _scheduler_loop() -> None:
+    """Wake every _SCHEDULER_TICK_SEC, fire any due schedules. Each
+    iteration is wrapped in try/except so a transient DB error doesn't
+    kill the worker. Stops only on _SCHEDULER_STOP."""
+    import store
+    while not _SCHEDULER_STOP.is_set():
+        try:
+            due = store.get_due_schedules()
+            for sched in due:
+                _fire_schedule(sched)
+        except Exception as e:
+            import traceback as _tb
+            _tb.print_exc()
+        if _SCHEDULER_STOP.wait(timeout=_SCHEDULER_TICK_SEC):
+            return
+
+
+def _fire_schedule(sched: dict) -> None:
+    """Launch a scheduled task and advance its next_fire_at (or
+    disable if one-shot)."""
+    import store
+    project = (store.get_project(sched["project_id"])
+               if sched.get("project_id") else None)
+    project_dir = (project["path"] if project else "")
+    res = launch_run(
+        sched["description"],
+        project_dir=project_dir,
+        force=False,
+        auto_commit=bool(sched.get("auto_commit")),
+        engine=(sched.get("engine") or "").strip(),
+    )
+    now = time.time()
+    interval = int(sched.get("interval_seconds") or 0)
+    fields: dict = {
+        "last_fired_at": now,
+        "last_task_id": res.get("launch_id"),
+    }
+    if interval > 0:
+        # Advance to next slot, never letting it slip into the past.
+        next_at = float(sched["next_fire_at"]) + interval
+        if next_at <= now:
+            # If we missed several intervals (e.g. process was down),
+            # snap to the next future tick — don't replay all missed.
+            next_at = now + interval
+        fields["next_fire_at"] = next_at
+    else:
+        # One-shot — disable now so we don't refire.
+        fields["enabled"] = False
+    store.update_schedule(sched["id"], **fields)
+
+
+def start_scheduler() -> None:
+    """Idempotent: spawn the scheduler thread if it isn't running."""
+    global _SCHEDULER_THREAD
+    if _SCHEDULER_THREAD is not None and _SCHEDULER_THREAD.is_alive():
+        return
+    _SCHEDULER_STOP.clear()
+    _SCHEDULER_THREAD = threading.Thread(
+        target=_scheduler_loop, daemon=True, name="orchestrator-scheduler"
+    )
+    _SCHEDULER_THREAD.start()
+
+
+def stop_scheduler() -> None:
+    _SCHEDULER_STOP.set()

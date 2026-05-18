@@ -12,6 +12,16 @@ worker's claimed change is actually correct and whether to ship it:
                                `git revert` the commit so we don't ship
                                a regression on top of a verified claim
 
+What the actual safety gate is — be explicit about this:
+The verifier emits VERIFY_PASS or VERIFY_FAIL based on its own runtime
+check, but that verdict is *model-vs-model* judgment. The genuine
+regression net is the `test_*.py` run inside `maybe_auto_commit`: if any
+test fails after the auto-commit, we revert. Earlier doc framing
+described "VERIFY_PASS" as the safety story; the reality is the
+verifier is a confidence boost on top of a regression-test gate. If
+this distinction matters to your decision (autonomy, auto-commit), trust
+the regression tests, not the verifier line.
+
 Coordinator keeps thin wrapper methods that delegate here, so external
 callers and tests can keep using `coord._run_verifier(...)` /
 `coord._maybe_auto_commit(...)` unchanged. Reading flow for a fresh
@@ -22,13 +32,99 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from store import get_agent, log_event
 
 if TYPE_CHECKING:
     from coordinator import Coordinator
+
+
+# ============================================================
+# Verdict — single typed result shape for everything verifier-shaped
+# ============================================================
+
+@dataclass
+class Verdict:
+    """Outcome of a verifier run.
+
+    Replaces the previous ad-hoc shapes (bool / "[Verifier: PASS] ..."
+    string / dict-with-seven-key-names) that `specialist_verdict_passed`
+    had to defensively shape-match. Producers now construct Verdict
+    directly; consumers check `verdict.passed` or read named fields.
+
+    `as_user_line()` reproduces the original `[Verifier: PASS] ...`
+    text so the user-facing result string stays the same as before.
+    """
+    verdict: Literal["pass", "fail", "unknown"]
+    summary: str = ""
+    command: str = ""
+    output: str = ""
+    discrepancy: str = ""
+
+    @classmethod
+    def from_message(cls, kind: str, data: dict) -> "Verdict":
+        if kind == "verify_pass":
+            return cls(
+                verdict="pass",
+                summary=data.get("summary", ""),
+                command=data.get("command", ""),
+                output=(data.get("output", "") or "")[:400],
+            )
+        if kind == "verify_fail":
+            return cls(
+                verdict="fail",
+                summary=data.get("summary", ""),
+                command=data.get("command", ""),
+                output=(data.get("output", "") or "")[:400],
+                discrepancy=data.get("discrepancy", ""),
+            )
+        return cls(verdict="unknown", summary="(unrecognized verifier message)")
+
+    @classmethod
+    def could_not_spawn(cls) -> "Verdict":
+        return cls(
+            verdict="unknown",
+            summary="verifier could not be spawned (budget?)",
+        )
+
+    @classmethod
+    def no_verdict(cls) -> "Verdict":
+        return cls(
+            verdict="unknown",
+            summary="verifier exited without emitting VERIFY_PASS or VERIFY_FAIL",
+        )
+
+    @classmethod
+    def workdir_missing(cls) -> "Verdict":
+        return cls(verdict="unknown", summary="specialist workdir missing")
+
+    @property
+    def passed(self) -> bool:
+        return self.verdict == "pass"
+
+    def as_user_line(self) -> str:
+        """The original `[Verifier: PASS] ...` text format — preserved so
+        the user-facing run summary doesn't change shape."""
+        if self.verdict == "pass":
+            label = "PASS"
+        elif self.verdict == "fail":
+            label = "FAIL"
+        elif "could not be spawned" in self.summary:
+            return ("[Verifier could not be spawned (budget?). "
+                    "No independent verification.]")
+        else:
+            label = "NO VERDICT"
+        line = f"[Verifier: {label}] {self.summary}"
+        if self.discrepancy:
+            line += f"\n  discrepancy: {self.discrepancy}"
+        if self.command:
+            line += f"\n  command: {self.command}"
+        if self.output:
+            line += f"\n  output: {self.output[:400]}"
+        return line
 
 
 # ============================================================
@@ -70,11 +166,12 @@ async def verify_specialist_child(
     """Run the verifier inside a TEAM specialist's worktree.
 
     Returns a dict shaped for the merge step:
-      {"agent_id": ..., "workdir": ..., "verdict": "PASS"|"FAIL", "summary": ...}
+      {"agent_id": ..., "workdir": ..., "verdict": Verdict, "summary": str}
+    The `verdict` field is the Verdict object; `summary` is the
+    user-facing string form for the merge log.
     """
     child = get_agent(child_id) or {}
     workdir = child.get("workdir")
-    verdict = "[Verifier: NO VERDICT] specialist workdir missing"
     if workdir:
         verdict = await run_verifier(
             coord,
@@ -83,15 +180,20 @@ async def verify_specialist_child(
             workdir_override=Path(workdir),
             verifier_context=f"specialist {child_id[-6:]}",
         )
-    passed = verdict.startswith("[Verifier: PASS]")
+    else:
+        verdict = Verdict.workdir_missing()
     data = {
         "agent_id": child_id,
         "workdir": workdir,
-        "verdict": "PASS" if passed else "FAIL",
-        "summary": verdict[:1000],
+        "verdict": verdict,
+        "summary": verdict.as_user_line()[:1000],
     }
+    # Event payloads have to be JSON-serializable; expand the Verdict.
     log_event("specialist_verifier_done", task_id=coord._task_id,
-              agent_id=child_id, payload=data)
+              agent_id=child_id,
+              payload={"agent_id": child_id, "workdir": workdir,
+                       "verdict": verdict.verdict,
+                       "summary": data["summary"]})
     return data
 
 
@@ -101,14 +203,8 @@ async def run_verifier(
     worker_result: str,
     workdir_override: Optional[Path] = None,
     verifier_context: str = "task",
-) -> str:
-    """Spawn the verifier agent, drive its protocol stream, return a verdict line.
-
-    Returns one of:
-      "[Verifier: PASS] <summary>\n  command: ...\n  output: ..."
-      "[Verifier: FAIL] <summary>\n  discrepancy: ...\n  command: ...\n  output: ..."
-      "[Verifier: NO VERDICT] verifier exited without emitting VERIFY_PASS or VERIFY_FAIL"
-      "[Verifier could not be spawned (budget?). No independent verification.]"
+) -> Verdict:
+    """Spawn the verifier agent, drive its protocol stream, return a Verdict.
 
     `workdir_override` lets a TEAM merge run the verifier inside a
     specialist's worktree; SOLO runs leave it None to use project_dir.
@@ -125,29 +221,25 @@ async def run_verifier(
         workdir_override=workdir_override,
     )
     if not verifier_id:
-        return "[Verifier could not be spawned (budget?). No independent verification.]"
+        return Verdict.could_not_spawn()
     agent = coord._active_agents[verifier_id]
-    verdict_line = ""
+    verdict: Optional[Verdict] = None
     accepted_terminal = False
     tool_call_count = 0
-    # Lift coordinator's tool-call hard cap so the verifier can't grind
-    # tokens in a loop either. Same constant, same enforcement model.
-    from coordinator import TOOL_CALL_HARD_CAP
+    # Same per-loop tool-call cap as the dispatcher and driver, with a
+    # per-role override if the verifier role config sets `tool_call_cap`.
+    cap = (getattr(agent, "role_config", None) or {}).get(
+        "tool_call_cap", coord.config.tool_call_cap)
     async for msg in agent.stream():
         coord._render_message(agent, msg)
         if msg.kind == "verify_pass":
-            verdict_line = (f"[Verifier: PASS] {msg.data.get('summary','')}\n"
-                            f"  command: {msg.data.get('command','')}\n"
-                            f"  output: {msg.data.get('output','')[:400]}")
+            verdict = Verdict.from_message(msg.kind, msg.data)
             log_event("verifier_pass", task_id=coord._task_id,
                       agent_id=verifier_id, payload=msg.data)
             accepted_terminal = True
             break
         elif msg.kind == "verify_fail":
-            verdict_line = (f"[Verifier: FAIL] {msg.data.get('summary','')}\n"
-                            f"  discrepancy: {msg.data.get('discrepancy','')}\n"
-                            f"  command: {msg.data.get('command','')}\n"
-                            f"  output: {msg.data.get('output','')[:400]}")
+            verdict = Verdict.from_message(msg.kind, msg.data)
             log_event("verifier_fail", task_id=coord._task_id,
                       agent_id=verifier_id, payload=msg.data)
             accepted_terminal = True
@@ -158,23 +250,23 @@ async def run_verifier(
                       payload={"name": msg.data.get("name"),
                                "input": msg.data.get("input", {})})
             tool_call_count += 1
-            if tool_call_count > TOOL_CALL_HARD_CAP:
+            if tool_call_count > cap:
                 log_event("agent_killed_runaway", task_id=coord._task_id,
                           agent_id=verifier_id,
-                          payload={"reason": f"verifier exceeded {TOOL_CALL_HARD_CAP} tool calls",
-                                   "tool_call_count": tool_call_count})
+                          payload={"reason": f"verifier exceeded {cap} tool calls",
+                                   "tool_call_count": tool_call_count,
+                                   "cap": cap})
                 await agent.kill()
                 break
     if accepted_terminal:
         await coord._finish_accepted_agent(agent)
     coord._account_agent_tokens(agent)
     coord._active_agents.pop(verifier_id, None)
-    if not verdict_line:
-        verdict_line = ("[Verifier: NO VERDICT] verifier exited without "
-                        "emitting VERIFY_PASS or VERIFY_FAIL")
+    if verdict is None:
+        verdict = Verdict.no_verdict()
         log_event("verifier_no_verdict", task_id=coord._task_id,
                   agent_id=verifier_id, payload={})
-    return verdict_line
+    return verdict
 
 
 # ============================================================
@@ -182,20 +274,22 @@ async def run_verifier(
 # ============================================================
 
 def maybe_auto_commit(
-    coord: "Coordinator", original_task: str, verdict: str,
+    coord: "Coordinator", original_task: str, verdict: Verdict,
 ) -> str:
     """Stage and commit project_dir changes when the verifier returned PASS.
 
     Only fires when ALL of these hold:
       - config.auto_commit is True
       - config.project_dir is set
-      - verdict starts with "[Verifier: PASS]"
+      - verdict.passed is True
       - project_dir is a git repo
       - there ARE uncommitted changes to commit
 
     After a successful commit, runs every `test_*.py` in project_dir as
     a regression net. If any fails, `git revert --no-edit <sha>` to
     undo the change (non-destructive: a new revert commit is added).
+    The regression-test pass is the *actual* safety gate; the verifier
+    verdict is advisory.
 
     Returns a one-line status string to be appended to the task result.
     """
@@ -203,7 +297,7 @@ def maybe_auto_commit(
         return ""
     if not coord.config.project_dir:
         return ""
-    if not verdict.startswith("[Verifier: PASS]"):
+    if not verdict.passed:
         return "[auto-commit skipped: verifier did not return PASS]"
     pd = str(coord.config.project_dir)
 
@@ -219,8 +313,7 @@ def maybe_auto_commit(
         return "[auto-commit skipped: no changes on disk]"
 
     first_line = original_task.split("\n", 1)[0].strip()[:60]
-    # Verifier summary = first line after the "[Verifier: PASS] " prefix.
-    v_summary = verdict.split("\n", 1)[0].replace("[Verifier: PASS] ", "")
+    v_summary = verdict.summary[:300]
     msg = (
         f"[orchestrator self-fix] {first_line}\n"
         f"\n"

@@ -79,6 +79,17 @@ COMPLETE_RE = re.compile(r"TASK_COMPLETE:\s*(.*)", re.DOTALL)
 FAST_PATH_RE = re.compile(r"FAST_PATH:\s*(.*)", re.DOTALL)
 MONITOR_HEALTHY_RE = re.compile(r"HEALTHY:\s*(.*)", re.DOTALL)
 
+# JSON-emitting protocol markers — used to distinguish "agent didn't speak
+# protocol" (fine, treat as text) from "agent emitted a known marker but its
+# JSON body was unparseable" (a real protocol error worth surfacing).
+_JSON_PROTOCOL_MARKERS: tuple[str, ...] = (
+    "SPAWN_BATCH:", "SPAWN_REQUEST:", "ESCALATE:",
+    "SOLO:", "TEAM:",
+    "HARD_STOP:", "ADVISORY:",
+    "COMPLEXITY_UPDATE:",
+    "VERIFY_PASS:", "VERIFY_FAIL:",
+)
+
 
 # tested by test_extract_json_after.py
 def _extract_json_after(text: str, marker: str, opener: str):
@@ -119,7 +130,9 @@ def _extract_json_after(text: str, marker: str, opener: str):
 @dataclass
 class AgentMessage:
     """A parsed message coming out of an agent's stream."""
-    kind: str           # "text" | "spawn_request" | "complete" | "complexity" | "error"
+    kind: str           # "text" | "spawn_request" | "spawn_batch" | "escalate" |
+                        # "complete" | "complexity" | "tool_use" | "error" |
+                        # "protocol_error" | dispatch_* | monitor_* | verify_*
     content: str
     data: dict = field(default_factory=dict)
 
@@ -164,6 +177,21 @@ def _parse_protocol_text(text: str) -> "AgentMessage":
         return AgentMessage("verify_fail", text, data)
     if m := COMPLETE_RE.search(text):
         return AgentMessage("complete", m.group(1).strip())
+
+    # No marker parsed. Before falling back to "text", check whether a
+    # known JSON-emitting marker is present in the text. If it is, the
+    # agent tried to speak protocol but the body didn't parse — surface
+    # that as protocol_error so the spawn / decision doesn't silently
+    # vanish as plain text. Previously this was the #1 cause of "the
+    # agent did the work but we lost it" failures.
+    for marker in _JSON_PROTOCOL_MARKERS:
+        if marker in text:
+            return AgentMessage(
+                "protocol_error",
+                text,
+                {"marker": marker,
+                 "preview": text[:500]},
+            )
     return AgentMessage("text", text)
 
 

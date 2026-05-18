@@ -1,0 +1,72 @@
+# Packaging for the orchestrator (Phase 4a).
+#
+# After `pip install -e .` from this directory you get two console
+# scripts on PATH:
+#
+#   orchestrator           — same as `python run.py ...`
+#   orchestrator-dashboard — same as `py -m dashboard`
+#
+# The package is intentionally stdlib-only (DECISIONS.md §11). This
+# pyproject.toml declares zero runtime dependencies; if that changes,
+# update DECISIONS.md alongside it.
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orchestrator-mvp"
+version = "0.1.0"
+description = "Multi-engine run platform for long-running agent work — Claude / Codex orchestration with first-class history, replay, budgets, and scheduled runs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+  {name = "Andre"},
+]
+keywords = ["claude", "codex", "agents", "orchestrator", "automation"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+]
+# Stdlib-only — see DECISIONS.md §11. Adding deps requires a real reason.
+dependencies = []
+
+[project.scripts]
+orchestrator = "run:main"
+orchestrator-dashboard = "dashboard.server:main"
+
+[project.urls]
+# Placeholders — fill in when there's a real homepage.
+Homepage = "https://example.com/orchestrator"
+
+[tool.setuptools]
+# Flat layout: every module sits at the repo root. Listing them
+# explicitly so setuptools doesn't try to auto-discover and pick up
+# tests/ or anything else by accident.
+py-modules = [
+  "run",
+  "coordinator",
+  "agent",
+  "agent_driver",
+  "dispatch",
+  "monitor",
+  "roles",
+  "store",
+  "verification",
+  "worktrees",
+  "launch_safety",
+  "user_config",
+]
+packages = ["dashboard"]
+
+[tool.setuptools.package-data]
+# Ship the dashboard static frontend bundle.
+"dashboard" = ["static/*.html", "static/*.css", "static/*.js"]

@@ -54,7 +54,12 @@ or `codex exec`, depending on role/override) whose stdout is parsed for protocol
 (`SPAWN_REQUEST`, `SPAWN_BATCH`, `TASK_COMPLETE`, `COMPLEXITY_UPDATE`,
 `ESCALATE`). The Coordinator handles spawn requests by checking
 budget/depth/permissions, then launches children. Everything writes to
-SQLite via `store.py` — that event log is the source of truth.
+SQLite via `store.py` — that event log is the source of truth **for the
+persisted history of a run**. In-memory orchestration state (the
+Coordinator's `_active_agents`, `_advisories`, `_accounted_tokens`,
+`_complexity_redispatched` flag) is NOT logged and is lost on a
+Coordinator crash; there is no auto-resume today. Treat the event log
+as authoritative for "what happened," not for "what is live right now."
 
 ## File map
 
@@ -77,7 +82,13 @@ SQLite via `store.py` — that event log is the source of truth.
 ## Self-improvement readiness (2026-05-08)
 
 The system is now considered **usable for bounded SOLO self-improvement
-tasks** on a real project directory. To use:
+tasks** on a real project directory. The actual safety gate when
+`auto_commit=True` is the `test_*.py` regression run inside
+`verification.maybe_auto_commit`: if any test fails after the auto-commit,
+the change is reverted via a new commit (non-destructive). The verifier's
+`VERIFY_PASS` / `VERIFY_FAIL` line is model-vs-model judgment on top of
+that gate, not the gate itself. Trust the regression tests, not the
+verdict string. To use:
 
 1. Set `PROJECT_DIR` env var (or paste the path / click "use repo" in
    the dashboard launcher).

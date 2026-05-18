@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import worktrees as worktrees_mod
 from coordinator import Coordinator, CoordinatorConfig
 
 
@@ -56,12 +57,12 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
         coord = self._coordinator()
         with patch("coordinator.log_event", self._log_event), \
              patch("worktrees.log_event", self._log_event):
-            wt_a = coord._create_specialist_worktree("coder-a")
-            wt_b = coord._create_specialist_worktree("coder-b")
+            wt_a = worktrees_mod.create_specialist_worktree(coord,"coder-a")
+            wt_b = worktrees_mod.create_specialist_worktree(coord,"coder-b")
             (wt_a / "alpha.txt").write_text("alpha\n", encoding="utf-8")
             (wt_b / "beta.txt").write_text("beta\n", encoding="utf-8")
 
-            summary = coord._merge_specialist_worktrees({
+            summary = worktrees_mod.merge_specialist_worktrees(coord,{
                 "coder-a": {
                     "verdict": "PASS",
                     "agent_id": "coder-a",
@@ -77,7 +78,7 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             })
 
         self.assertEqual(len(summary["merged"]), 2)
-        self.assertIsNone(summary["cleanup"]["failed"])
+        self.assertEqual(summary["cleanup"]["failures"], [])
         self.assertEqual(len(summary["cleanup"]["removed"]), 2)
         self.assertFalse(wt_a.exists())
         self.assertFalse(wt_b.exists())
@@ -94,12 +95,16 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
         ]).stdout
         self.assertEqual(branches.strip(), "")
 
-    def test_cleanup_failure_logs_event_and_leaves_remaining_worktrees(self):
+    def test_cleanup_records_failure_but_continues_with_remaining_targets(self):
+        # First target is bogus (worktree not registered); second is real.
+        # Expected: the first is recorded as a failure, the second is still
+        # removed cleanly. Previous behaviour bailed on the first, leaving
+        # the second on disk forever — that's the disk-leak this fixes.
         coord = self._coordinator()
         with patch("coordinator.log_event", self._log_event), \
              patch("worktrees.log_event", self._log_event):
-            wt_b = coord._create_specialist_worktree("coder-b")
-            result = coord._cleanup_merged_specialist_worktrees([
+            wt_b = worktrees_mod.create_specialist_worktree(coord,"coder-b")
+            result = worktrees_mod.cleanup_merged_specialist_worktrees(coord,[
                 {
                     "specialist": "coder-a",
                     "agent_id": "coder-a",
@@ -114,9 +119,12 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
                 },
             ])
 
-        self.assertEqual(result["removed"], [])
-        self.assertEqual(result["failed"]["reason"], "worktree is not registered")
-        self.assertTrue(wt_b.exists())
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertEqual(result["failures"][0]["reason"],
+                         "worktree is not registered")
+        self.assertEqual(len(result["removed"]), 1)
+        self.assertEqual(result["removed"][0]["specialist"], "coder-b")
+        self.assertFalse(wt_b.exists())
         self.assertTrue(any(
             event["kind"] == "team_cleanup_failed"
             for event in self.events
@@ -126,8 +134,8 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
         coord = self._coordinator()
         with patch("coordinator.log_event", self._log_event), \
              patch("worktrees.log_event", self._log_event):
-            wt_a = coord._create_specialist_worktree("coder-a")
-            result = coord._cleanup_merged_specialist_worktrees([
+            wt_a = worktrees_mod.create_specialist_worktree(coord,"coder-a")
+            result = worktrees_mod.cleanup_merged_specialist_worktrees(coord,[
                 {
                     "specialist": "coder-a",
                     "agent_id": "coder-a",
@@ -137,7 +145,8 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             ])
 
         self.assertEqual(result["removed"], [])
-        self.assertEqual(result["failed"]["reason"], "branch is not present")
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertEqual(result["failures"][0]["reason"], "branch is not present")
         self.assertTrue(wt_a.exists())
         worktree_list = self._run([
             "git", "-C", str(self.repo), "worktree", "list"
@@ -151,17 +160,17 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
     def test_run_task_allows_team_project_dir_when_worktree_root_is_set(self):
         coord = self._coordinator()
 
-        async def fake_dispatcher(_description):
+        async def fake_dispatcher(_coord, _description):
             return ("team", {
                 "lead": {"role_name": "lead"},
                 "available_specialists": ["coder"],
             })
 
-        async def fake_team(_description, _data):
-            wt = coord._create_specialist_worktree("coder-a")
+        async def fake_team(_coord, _description, _data):
+            wt = worktrees_mod.create_specialist_worktree(coord,"coder-a")
             (wt / "merged.txt").write_text("merged\n", encoding="utf-8")
-            coord._commit_specialist_worktree(wt, "coder-a", "coder-a")
-            summary = coord._merge_specialist_worktrees({
+            worktrees_mod.commit_specialist_worktree(wt, "coder-a", "coder-a")
+            summary = worktrees_mod.merge_specialist_worktrees(coord,{
                 "coder-a": {
                     "verdict": "PASS",
                     "agent_id": "coder-a",
@@ -171,18 +180,20 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             })
             return "TEAM merged: {}".format(summary)
 
-        async def fake_verifier(_description, _result):
-            return "[Verifier: PASS] runtime check passed"
+        async def fake_verifier(_coord, _description, _result, **_kwargs):
+            from verification import Verdict
+            return Verdict(verdict="pass", summary="runtime check passed")
 
         with (
             patch("coordinator.create_task", return_value="task_run_task"),
             patch("coordinator.update_task", lambda *args, **kwargs: None),
             patch("coordinator.log_event", self._log_event),
             patch("worktrees.log_event", self._log_event),
-            patch.object(coord, "_run_dispatcher", fake_dispatcher),
-            patch.object(coord, "_run_team", fake_team),
-            patch.object(coord, "_run_verifier", fake_verifier),
-            patch.object(coord, "_monitor_loop", side_effect=asyncio.CancelledError),
+            patch("coordinator.dispatch.run_dispatcher", fake_dispatcher),
+            patch("coordinator.dispatch.run_team", fake_team),
+            patch("coordinator.verification.run_verifier", fake_verifier),
+            patch("coordinator.monitor_module.monitor_loop",
+                  side_effect=asyncio.CancelledError),
         ):
             result = asyncio.run(coord.run_task("TEAM-shaped merge task"))
 
@@ -195,7 +206,7 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
     def test_run_task_refuses_team_project_dir_without_worktree_root(self):
         coord = Coordinator(CoordinatorConfig(project_dir=self.repo))
 
-        async def fake_dispatcher(_description):
+        async def fake_dispatcher(_coord, _description):
             return ("team", {
                 "lead": {"role_name": "lead"},
                 "available_specialists": ["coder"],
@@ -206,8 +217,9 @@ class TestCoordinatorWorktreeCleanup(unittest.TestCase):
             patch("coordinator.update_task", lambda *args, **kwargs: None),
             patch("coordinator.log_event", self._log_event),
             patch("worktrees.log_event", self._log_event),
-            patch.object(coord, "_run_dispatcher", fake_dispatcher),
-            patch.object(coord, "_monitor_loop", side_effect=asyncio.CancelledError),
+            patch("coordinator.dispatch.run_dispatcher", fake_dispatcher),
+            patch("coordinator.monitor_module.monitor_loop",
+                  side_effect=asyncio.CancelledError),
         ):
             result = asyncio.run(coord.run_task("TEAM-shaped merge task"))
 

@@ -1,8 +1,8 @@
 """Regression tests for verifier Windows command guidance."""
 import unittest
 
-from coordinator import Coordinator
 from roles import get_role
+from verification import build_verifier_prompt
 
 
 EXPECTED_PYTHON_HINT = "`py` for Python checks"
@@ -31,7 +31,7 @@ class TestVerifierWindowsGuidance(unittest.TestCase):
         self.assertIn("Do not run literal `bash -lc`", prompt)
 
     def test_dynamic_verifier_prompt_has_windows_guidance(self):
-        prompt = Coordinator.build_verifier_prompt(
+        prompt = build_verifier_prompt(
             "Add the feature",
             "TASK_COMPLETE: implemented and verified",
         )

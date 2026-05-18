@@ -1,0 +1,3 @@
+[console_scripts]
+orchestrator = run:main
+orchestrator-dashboard = dashboard.server:main

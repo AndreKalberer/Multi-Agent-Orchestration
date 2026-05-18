@@ -37,16 +37,27 @@ if TYPE_CHECKING:
 def specialist_verdict_passed(verdict) -> bool:
     """Return True iff the verifier's verdict for a specialist counts as PASS.
 
-    Forgiving about shape because verdicts come from multiple sources:
-    a raw bool, a "PASS"/"FAIL" string, or a dict with various key names
-    ("passed", "verdict", "status", "result", "outcome").
+    Canonical shape today is `Verdict` (or a dict containing one under
+    the "verdict" key). The legacy shapes (bool / string / dict with
+    "passed"/"status"/etc.) are still accepted as fallbacks so test
+    fixtures and any old event-log replay paths keep working — but new
+    producers should construct `verification.Verdict` directly.
     """
+    # Import here to avoid a runtime cycle (verification imports nothing
+    # from worktrees, so this is one-way).
+    from verification import Verdict
+
+    if isinstance(verdict, Verdict):
+        return verdict.passed
     if isinstance(verdict, bool):
         return verdict
     if isinstance(verdict, str):
         normalized = verdict.strip().upper()
         return normalized.startswith("PASS") or normalized.startswith("VERIFY_PASS")
     if isinstance(verdict, dict):
+        inner = verdict.get("verdict")
+        if isinstance(inner, Verdict):
+            return inner.passed
         for key in ("passed", "pass", "ok"):
             if isinstance(verdict.get(key), bool):
                 return bool(verdict[key])
@@ -338,14 +349,21 @@ def cleanup_merged_specialist_worktrees(
 
     Two-pass: preflight every target (worktree registered? branch exists?)
     BEFORE removing anything, then on the second pass actually `git worktree
-    remove` + `git branch -D`. Stops at the first failure so survivors stay
-    on disk for human inspection.
+    remove` + `git branch -D`.
+
+    Failure mode: per-item failures are collected in `result["failures"]`
+    and the loop continues with the remaining targets. Previous behaviour
+    bailed at the first failure and left every later worktree on disk,
+    which compounded into a hidden disk leak over many runs. Genuinely
+    global failures (project_dir not configured, `git worktree list`
+    itself failing) still short-circuit — we can't sensibly proceed.
     """
-    result = {"removed": [], "failed": None}
+    result = {"removed": [], "failures": []}
     if coord.config.project_dir is None:
-        result["failed"] = {"reason": "project_dir not configured"}
+        failure = {"reason": "project_dir not configured", "scope": "global"}
+        result["failures"].append(failure)
         log_event("team_cleanup_failed", task_id=coord._task_id,
-                  payload=result["failed"])
+                  payload=failure)
         return result
 
     project_dir = str(coord.config.project_dir)
@@ -356,11 +374,12 @@ def cleanup_merged_specialist_worktrees(
     )
     if worktree_list.returncode != 0:
         failure = {"reason": "could not list git worktrees",
+                   "scope": "global",
                    "command": "git worktree list",
                    "returncode": worktree_list.returncode,
                    "stdout": (worktree_list.stdout or "")[:500],
                    "stderr": (worktree_list.stderr or "")[:500]}
-        result["failed"] = failure
+        result["failures"].append(failure)
         log_event("team_cleanup_failed", task_id=coord._task_id,
                   payload=failure)
         return result
@@ -373,22 +392,26 @@ def cleanup_merged_specialist_worktrees(
             except OSError:
                 registered_worktrees.add(line[9:])
 
-    # Preflight pass: validate every target before mutating anything.
+    def _record_item_failure(item: dict, agent_id, failure: dict) -> None:
+        result["failures"].append(failure)
+        log_event("team_cleanup_failed", task_id=coord._task_id,
+                  agent_id=agent_id if isinstance(agent_id, str) else None,
+                  payload=failure)
+
+    # Preflight pass: validate every target. Skip-and-continue on any
+    # per-item failure so later targets still get processed.
     for item in merged:
         workdir = item.get("workdir")
         branch = item.get("branch")
         agent_id = item.get("agent_id")
         if not workdir or not branch:
-            failure = {"specialist": item.get("specialist"),
-                       "agent_id": agent_id,
-                       "workdir": workdir,
-                       "branch": branch,
-                       "reason": "missing cleanup target"}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=coord._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=failure)
-            return result
+            _record_item_failure(item, agent_id, {
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": workdir,
+                "branch": branch,
+                "reason": "missing cleanup target"})
+            continue
 
         workdir_path = Path(str(workdir))
         try:
@@ -396,16 +419,13 @@ def cleanup_merged_specialist_worktrees(
         except OSError:
             resolved_workdir = str(workdir_path)
         if resolved_workdir not in registered_worktrees:
-            failure = {"specialist": item.get("specialist"),
-                       "agent_id": agent_id,
-                       "workdir": str(workdir),
-                       "branch": str(branch),
-                       "reason": "worktree is not registered"}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=coord._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=failure)
-            return result
+            _record_item_failure(item, agent_id, {
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": str(workdir),
+                "branch": str(branch),
+                "reason": "worktree is not registered"})
+            continue
 
         branch_ref = f"refs/heads/{branch}"
         branch_check = subprocess.run(
@@ -414,60 +434,55 @@ def cleanup_merged_specialist_worktrees(
             capture_output=True, text=True, timeout=30,
         )
         if branch_check.returncode != 0:
-            failure = {"specialist": item.get("specialist"),
-                       "agent_id": agent_id,
-                       "workdir": str(workdir),
-                       "branch": str(branch),
-                       "reason": "branch is not present",
-                       "command": "git show-ref --verify",
-                       "returncode": branch_check.returncode}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=coord._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=failure)
-            return result
+            _record_item_failure(item, agent_id, {
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": str(workdir),
+                "branch": str(branch),
+                "reason": "branch is not present",
+                "command": "git show-ref --verify",
+                "returncode": branch_check.returncode})
+            continue
 
         targets.append((item, workdir, branch, agent_id))
 
-    # Action pass: remove worktree + delete branch for each preflighted target.
+    # Action pass: remove worktree + delete branch for each preflighted
+    # target. Continue past per-item failures.
     for item, workdir, branch, agent_id in targets:
         remove = subprocess.run(
             ["git", "-C", project_dir, "worktree", "remove", str(workdir)],
             capture_output=True, text=True, timeout=30,
         )
         if remove.returncode != 0:
-            failure = {"specialist": item.get("specialist"),
-                       "agent_id": agent_id,
-                       "workdir": str(workdir),
-                       "branch": str(branch),
-                       "command": "git worktree remove",
-                       "returncode": remove.returncode,
-                       "stdout": (remove.stdout or "")[:500],
-                       "stderr": (remove.stderr or "")[:500]}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=coord._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=failure)
-            return result
+            _record_item_failure(item, agent_id, {
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": str(workdir),
+                "branch": str(branch),
+                "command": "git worktree remove",
+                "returncode": remove.returncode,
+                "stdout": (remove.stdout or "")[:500],
+                "stderr": (remove.stderr or "")[:500]})
+            continue
 
         delete = subprocess.run(
             ["git", "-C", project_dir, "branch", "-D", str(branch)],
             capture_output=True, text=True, timeout=30,
         )
         if delete.returncode != 0:
-            failure = {"specialist": item.get("specialist"),
-                       "agent_id": agent_id,
-                       "workdir": str(workdir),
-                       "branch": str(branch),
-                       "command": "git branch -D",
-                       "returncode": delete.returncode,
-                       "stdout": (delete.stdout or "")[:500],
-                       "stderr": (delete.stderr or "")[:500]}
-            result["failed"] = failure
-            log_event("team_cleanup_failed", task_id=coord._task_id,
-                      agent_id=agent_id if isinstance(agent_id, str) else None,
-                      payload=failure)
-            return result
+            # Worktree IS already gone at this point — record explicitly
+            # so the operator knows the branch is the only thing leaked.
+            _record_item_failure(item, agent_id, {
+                "specialist": item.get("specialist"),
+                "agent_id": agent_id,
+                "workdir": str(workdir),
+                "branch": str(branch),
+                "command": "git branch -D",
+                "returncode": delete.returncode,
+                "stdout": (delete.stdout or "")[:500],
+                "stderr": (delete.stderr or "")[:500],
+                "partial": "worktree_removed_branch_left"})
+            continue
 
         result["removed"].append({
             "specialist": item.get("specialist"),
