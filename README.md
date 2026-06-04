@@ -1,9 +1,26 @@
-# Orchestrator — Step 2 (dynamic topology)
+# Multi-Agent Orchestration
 
-A Python coordinator that runs **Claude Code** subprocesses as agents,
-with the topology decided per-task instead of hard-coded.
+A Python coordinator that runs **Claude Code** subprocesses as agents, with the
+team topology decided **per task** instead of hard-coded.
 
-## What's new vs. step 1
+**Why dynamic topology?** Most multi-agent setups always spin up the same fixed
+hierarchy (a "CEO" plus workers), which burns tokens and latency on simple tasks
+and is too rigid for complex ones. Here a one-shot *dispatcher* reads each task
+first and picks the cheapest structure that can solve it — so "what is 2+2" stays
+~free while a real build gets a coordinated team.
+
+```
+Task
+  │
+  ▼
+┌─────────────┐   FAST_PATH ─► dispatcher answers directly (no agents spawn)
+│ Dispatcher  │─► SOLO ──────► one dynamically-configured agent
+└─────────────┘   TEAM ──────► a dynamic lead coordinates specialists
+                                  ▲
+                  Monitor (Haiku, every 90s): HEALTHY / ADVISORY / HARD_STOP
+```
+
+## How it works
 
 There is **no permanent CEO**. Each run begins with a one-shot
 **dispatcher** that reads the task and outputs ONE of:
@@ -51,10 +68,15 @@ step 3.)
 
 The lead role is **dynamic** — the dispatcher invents it per-task.
 
+## Prerequisites
+
+- Python 3.9+ (standard library only — no pip install needed)
+- The **Claude Code** CLI installed and on your `PATH` (the orchestrator shells out to `claude`)
+- `ANTHROPIC_API_KEY` set in your environment
+
 ## Run
 
 ```bash
-cd orchestrator
 python run.py "your task here"
 ```
 
@@ -62,6 +84,24 @@ Optional env vars:
 ```bash
 TOKEN_BUDGET=1000000 AGENT_SLOTS=15 MAX_DEPTH=4 python run.py "..."
 ```
+
+### Example
+
+```bash
+$ python run.py "what is the capital of France?"
+DISPATCH: FAST_PATH        # trivial → answered directly, zero agents spawned
+> Paris.
+
+$ python run.py "build a CLI todo app in Python with add/list/done and tests"
+DISPATCH: TEAM             # dispatcher invents a 'lead_engineer' lead
+  SPAWN coder      → writes todo.py
+  SPAWN coder      → writes test_todo.py
+  SPAWN reviewer   → checks edge cases
+MONITOR: HEALTHY (t+90s)
+> Done. 3 files written, 7 tests passing.
+```
+
+(Output abbreviated; the real run streams structured events — inspect them below.)
 
 ## Inspecting a run
 
@@ -99,3 +139,7 @@ sqlite3 logs/orchestrator.db
   The advisory-then-hard-stop tiering exists to absorb this.
 - **`claude` binary path.** If your install is in a non-standard
   location, edit `agent.py` `_build_command` to use the full path.
+
+## License
+
+[MIT](LICENSE)
